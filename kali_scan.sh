@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# kali_scan.sh v1.0 - pindai arsip hasil assess.sh dengan Trivy di mesin Kali.
+# kali_scan.sh v1.1 - pindai arsip hasil assess.sh dengan Trivy di mesin Kali.
 #
-# Pakai : ./kali_scan.sh <assess-xxx.tar.gz> [SHA256-yang-dicetak-assess.sh]
+# Pakai : ./kali_scan.sh <assess-xxx.tar.gz | .tar> [SHA256-yang-dicetak-assess.sh]
+#         Nama file boleh berbeda; nama folder dibaca dari isi arsip.
 # Hasil : <nama>-trivy.txt  (gabungan semua hasil, kirim ke analis bersama <nama>.txt)
 #         <nama>-trivy/     (hasil JSON per file, arsip lokal)
 #
@@ -25,13 +26,16 @@ else
   echo "PERINGATAN: SHA256 pembanding tidak diberikan; cocokkan manual dengan keluaran assess.sh." >&2
 fi
 
-# 2. Tolak arsip dengan path berbahaya, lalu ekstrak ke folder baru
-if tar tzf "$ARC" | grep -qE '^/|(^|/)\.\.(/|$)'; then echo "GAGAL: arsip berisi path absolut atau '..'" >&2; exit 1; fi
-NAME=$(basename "$ARC" .tar.gz)
+# 2. Tolak arsip dengan path berbahaya, lalu ekstrak ke folder baru (gz / tar polos otomatis)
+LIST=$(tar tf "$ARC" 2>/dev/null) || { echo "GAGAL: file bukan arsip tar/tar.gz yang valid" >&2; exit 1; }
+if printf '%s\n' "$LIST" | grep -qE '^/|(^|/)\.\.(/|$)'; then echo "GAGAL: arsip berisi path absolut atau '..'" >&2; exit 1; fi
+TOP=$(printf '%s\n' "$LIST" | sed 's#^\./##' | cut -d/ -f1 | grep -v '^$' | sort -u)
+[ "$(printf '%s\n' "$TOP" | wc -l)" = 1 ] || { echo "GAGAL: arsip harus berisi tepat 1 folder (ditemukan: $(echo $TOP))" >&2; exit 1; }
+NAME="$TOP"
 WORK=$(mktemp -d "./${NAME}.XXXXXX") || exit 1
-tar xzf "$ARC" -C "$WORK" --no-same-owner --no-same-permissions || { echo "GAGAL ekstrak" >&2; exit 1; }
+tar xf "$ARC" -C "$WORK" --no-same-owner --no-same-permissions || { echo "GAGAL ekstrak" >&2; exit 1; }
 SRC="$WORK/$NAME"
-[ -d "$SRC" ] || { echo "GAGAL: struktur arsip tidak dikenal" >&2; exit 1; }
+[ -d "$SRC" ] || { echo "GAGAL: struktur arsip tidak dikenal (folder $NAME tidak ada)" >&2; exit 1; }
 ( cd "$SRC" && sha256sum -c SHA256SUMS >/dev/null ) || { echo "GAGAL: isi arsip tidak cocok dengan SHA256SUMS" >&2; exit 1; }
 echo "Isi arsip utuh (SHA256SUMS cocok)."
 
