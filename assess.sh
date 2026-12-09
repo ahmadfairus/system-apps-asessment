@@ -1,7 +1,7 @@
 #!/bin/bash
 #==============================================================================
 # assess.sh - Assessment keamanan server (READ-ONLY), SATU script SATU output
-# Versi : 4.8   Target: CentOS/RHEL 7 (juga RHEL/Rocky/Alma 8-9)
+# Versi : 4.9   Target: CentOS/RHEL 7 (juga RHEL/Rocky/Alma 8-9)
 # Cakupan: OS, SSH, akun, hardening, port, filesystem, Apache/Nginx, MariaDB/
 #          MySQL, PostgreSQL, WildFly/JBoss, Tomcat, Spring Boot, Java lain,
 #          inventaris SEMUA library Java di SELURUH disk (jar/war/ear, termasuk
@@ -41,13 +41,22 @@
 #           sbom/*.cdx.json   daftar komponen untuk Trivy (per host/container)
 #           config/           Dockerfile/Compose, secret disamarkan
 #         SHA256 arsip dicetak di akhir untuk dicocokkan setelah disalin.
+# v4.9 : analisis vhost/reverse proxy diperdalam -> Include di dalam <VirtualHost>
+#        diikuti di tempat; crossing antar vhost lewat ProxyPassMatch/RewriteRule [P]
+#        dan nama backend berbeda yang menunjuk alamat sama (/etc/hosts, getent);
+#        <Proxy>/<ProxyMatch> + Require dan RewriteCond REMOTE_ADDR dikenali sebagai
+#        pembatasan; trik normalisasi (nocanon, AllowEncodedSlashes, nginx off-by-slash,
+#        ..;/ dan ;param ke backend Java); vhost default per IP:port; ServerAlias;
+#        uji live per vhost dengan SNI/Host (sertifikat, SAN, TLS, header);
+#        raw/web_bypass_tests.txt berisi perintah curl siap uji. Perbaikan: FP cipher
+#        TLS 1.3, ${APACHE_LOG_DIR} (envvars Ubuntu), curl lokal tanpa proxy env.
 # Script ini TIDAK mengubah konfigurasi, TIDAK me-restart service, TIDAK
 # menginstal apa pun, dan nilai password/secret DISAMARKAN (****).
 #==============================================================================
 set -u
 umask 077
 
-SCRIPT_VERSION="4.8"
+SCRIPT_VERSION="4.9"
 APACHE_MIN="2.4.71"   # versi Apache aman minimal (untuk Apache hasil kompilasi sendiri); perbarui saat ada rilis keamanan
 OUTBASE="/tmp"
 SKIP_FS=0
@@ -129,7 +138,13 @@ mkdir -p "$RAW" || { echo "Gagal membuat $RAW" >&2; exit 1; }
 renice -n 19 -p $$ >/dev/null 2>&1
 command -v ionice >/dev/null 2>&1 && ionice -c3 -p $$ >/dev/null 2>&1
 
+# python3 > python > python2 > platform-python (RHEL/Rocky 8 minimal: dipakai dnf, tanpa /usr/bin/python3)
 PY=$(command -v python3 || command -v python || command -v python2 || true)
+if [ -z "$PY" ]; then
+  for p in /usr/libexec/platform-python /usr/libexec/platform-python3* /usr/bin/python3.[0-9]*; do
+    [ -x "$p" ] && { PY=$p; break; }
+  done
+fi
 
 #------------------------------------------------------------------------------
 # FUNGSI BANTU
@@ -1788,7 +1803,7 @@ web_live_checks() { # $1=label, $2=pid
       done
       [ -n "$weak" ] && finding MEDIUM WEB-TLS-01 Web "Protokol TLS usang diizinkan" "$label port $port:$weak" \
         "Izinkan hanya TLSv1.2 dan TLSv1.3. Apache: SSLProtocol -all +TLSv1.2 (+TLSv1.3); Nginx: ssl_protocols TLSv1.2 TLSv1.3;"
-      echo | timeout 8 openssl s_client -connect "$tgt:$port" -cipher 'RC4:DES:3DES:NULL:EXPORT:aNULL:eNULL:MD5' >/dev/null 2>&1 && \
+      echo | timeout 8 openssl s_client -connect "$tgt:$port" $(openssl s_client -help 2>&1 | grep -q -- '-no_tls1_3' && echo -no_tls1_3) -cipher 'RC4:DES:3DES:NULL:EXPORT:aNULL:eNULL:MD5' >/dev/null 2>&1 && \
         finding MEDIUM WEB-TLS-02 Web "Cipher TLS lemah diizinkan (RC4/DES/3DES/NULL/EXPORT)" "$label port $port" \
           "Gunakan cipher suite modern (ECDHE + AES-GCM/CHACHA20); lihat Mozilla SSL Configuration Generator profil 'intermediate'."
       enddate=$(echo | timeout 8 openssl s_client -connect "$tgt:$port" 2>/dev/null | openssl x509 -noout -enddate -subject 2>/dev/null)
@@ -1802,18 +1817,18 @@ web_live_checks() { # $1=label, $2=pid
           finding MEDIUM WEB-CERT-02 Web "Sertifikat TLS kedaluwarsa < 30 hari" "$label port $port: sisa $days hari" "Perbarui sertifikat dan pasang monitoring masa berlaku."
         fi
       fi
-      hdr=$(curl -skI -m 8 "https://$tgt:$port/" 2>/dev/null | tr -d '\r')
-      code=$(curl -sk -X TRACE -m 8 -o /dev/null -w '%{http_code}' "https://$tgt:$port/" 2>/dev/null)
+      hdr=$(curl --noproxy '*' -skI -m 8 "https://$tgt:$port/" 2>/dev/null | tr -d '\r')
+      code=$(curl --noproxy '*' -sk -X TRACE -m 8 -o /dev/null -w '%{http_code}' "https://$tgt:$port/" 2>/dev/null)
       miss=""
       echo "$hdr" | grep -qi '^strict-transport-security:' || miss="$miss Strict-Transport-Security"
     else
       # ---- port HTTP biasa ----
-      hdr=$(curl -sI -m 8 "http://$tgt:$port/" 2>/dev/null | tr -d '\r')
+      hdr=$(curl --noproxy '*' -sI -m 8 "http://$tgt:$port/" 2>/dev/null | tr -d '\r')
       [ -z "$hdr" ] && continue
-      code=$(curl -s -X TRACE -m 8 -o /dev/null -w '%{http_code}' "http://$tgt:$port/" 2>/dev/null)
+      code=$(curl --noproxy '*' -s -X TRACE -m 8 -o /dev/null -w '%{http_code}' "http://$tgt:$port/" 2>/dev/null)
       miss=""
       if ! echo "$hdr" | head -n1 | grep -qE ' (301|302|303|307|308) '; then
-        finding LOW WEB-HTTP-01 Web "Port HTTP tanpa redirect ke HTTPS" "$label port $port: $(echo "$hdr" | head -n1)" \
+        finding LOW WEB-HTTP-01 Web "Port HTTP tanpa redirect ke HTTPS" "$label port $port (uji ke $tgt tanpa Host; per vhost lihat WEB-VH-HTTP-01): $(echo "$hdr" | head -n1)" \
           "Redirect semua HTTP ke HTTPS, kecuali port ini memang hanya untuk traffic internal/health check."
       fi
     fi
@@ -2011,6 +2026,82 @@ app_log_targets() { # $1=pid $2=label [$3=file config Spring gabungan]
 
 # Analisis reverse proxy (bypass whitelist), cipher/protokol per baris, lokasi & izin log,
 # dan jejak serangan di access log. Input: $OUT/.webfiles, $OUT/.applogs
+# Uji live PER VHOST (SNI + Host header), target dari analyzer ($OUT/.vhost_live: nama ip port ssl)
+web_live_vhosts() {
+  [ "$NO_NET" -eq 1 ] && { rm -f "$OUT/.vhost_live"; return 0; }
+  [ -s "$OUT/.vhost_live" ] || { rm -f "$OUT/.vhost_live"; return 0; }
+  have curl || { rm -f "$OUT/.vhost_live"; return 0; }
+  local name ip port ssl n=0 no13="" cert end="" exp days sans ok d nm weak proto hdr miss code
+  local l_exp="" l_soon="" l_mis="" l_old="" l_weak="" l_hdr="" l_ban="" l_http="" l_trace=""
+  have openssl && openssl s_client -help 2>&1 | grep -q -- '-no_tls1_3' && no13="-no_tls1_3"
+  log "Uji live per vhost (SNI/Host): $(wc -l < "$OUT/.vhost_live") target"
+  : > "$RAW/web_vhost_live.txt"
+  while IFS=$'\t' read -r name ip port ssl; do
+    [ -z "$name" ] && continue
+    n=$((n+1)); [ "$n" -gt 40 ] && break
+    if [ "$ssl" = 1 ]; then
+      if have openssl; then
+        cert=$(echo | timeout 8 openssl s_client -connect "$ip:$port" -servername "$name" 2>/dev/null | openssl x509 -noout -enddate -subject -text 2>/dev/null)
+        end=$(echo "$cert" | sed -n 's/^notAfter=//p' | head -n1)
+        sans=$(echo "$cert" | grep -A1 'Subject Alternative Name' | tail -n1 | tr ',' '\n' | sed -n 's/^[[:space:]]*DNS://p')
+        [ -z "$sans" ] && sans=$(echo "$cert" | sed -n 's/^subject=.*CN *= *\([^,/]*\).*/\1/p' | head -n1)
+        if [ -n "$end" ]; then
+          exp=$(date -d "$end" +%s 2>/dev/null); days=""
+          [ -n "$exp" ] && days=$(( (exp - $(date +%s)) / 86400 ))
+          [ -n "$days" ] && [ "$days" -lt 0 ] && l_exp="$l_exp $name:$port($end)"
+          [ -n "$days" ] && [ "$days" -ge 0 ] && [ "$days" -lt 30 ] && l_soon="$l_soon $name:$port(sisa ${days} hari)"
+          ok=0
+          for d in $sans; do
+            d=$(echo "$d" | tr 'A-Z' 'a-z'); nm=$(echo "$name" | tr 'A-Z' 'a-z')
+            if [ "$d" = "$nm" ]; then ok=1; break; fi
+            case "$d" in \*.*) [ "${nm#*.}" = "${d#\*.}" ] && { ok=1; break; } ;; esac
+          done
+          [ "$ok" -eq 0 ] && l_mis="$l_mis $name:$port[cert:$(echo $sans | cut -c1-60)]"
+        fi
+        weak=""
+        for proto in tls1 tls1_1; do
+          echo | timeout 8 openssl s_client -connect "$ip:$port" -servername "$name" -"$proto" >/dev/null 2>&1 && weak="$weak $proto"
+        done
+        [ -n "$weak" ] && l_old="$l_old $name:$port($weak )"
+        echo | timeout 8 openssl s_client -connect "$ip:$port" -servername "$name" $no13 -cipher 'RC4:DES:3DES:NULL:EXPORT:aNULL:eNULL:MD5' >/dev/null 2>&1 && l_weak="$l_weak $name:$port"
+      fi
+      hdr=$(curl --noproxy '*' -skI -m 8 --resolve "$name:$port:$ip" "https://$name:$port/" 2>/dev/null | tr -d '\r')
+      code=$(curl --noproxy '*' -sk -X TRACE -m 8 -o /dev/null -w '%{http_code}' --resolve "$name:$port:$ip" "https://$name:$port/" 2>/dev/null)
+      miss=""
+      echo "$hdr" | grep -qi '^strict-transport-security:' || miss="$miss HSTS"
+    else
+      hdr=$(curl --noproxy '*' -sI -m 8 --resolve "$name:$port:$ip" "http://$name:$port/" 2>/dev/null | tr -d '\r')
+      [ -z "$hdr" ] && continue
+      code=$(curl --noproxy '*' -s -X TRACE -m 8 -o /dev/null -w '%{http_code}' --resolve "$name:$port:$ip" "http://$name:$port/" 2>/dev/null)
+      miss=""
+      echo "$hdr" | head -n1 | grep -qE ' (301|302|303|307|308) ' || l_http="$l_http $name:$port($(echo "$hdr" | head -n1 | cut -c1-20))"
+    fi
+    { echo "== $name ($ip:$port ssl=$ssl) =="; [ -n "$end" ] && echo "cert notAfter=$end SAN=$(echo $sans | cut -c1-120)"; echo "$hdr"; echo "TRACE -> $code"; echo; } >> "$RAW/web_vhost_live.txt"
+    end=""
+    [ -z "$hdr" ] && continue
+    echo "$hdr" | grep -qi '^x-frame-options:' || echo "$hdr" | grep -qi 'frame-ancestors' || miss="$miss X-Frame-Options"
+    echo "$hdr" | grep -qi '^x-content-type-options:' || miss="$miss X-Content-Type-Options"
+    [ -n "$miss" ] && [ "$ssl" = 1 ] && l_hdr="$l_hdr $name:$port[$miss ]"
+    echo "$hdr" | grep -qiE '^server:.*[0-9]|^x-powered-by:' && l_ban="$l_ban $name:$port"
+    [ "$code" = "200" ] && l_trace="$l_trace $name:$port"
+  done < "$OUT/.vhost_live"
+  rm -f "$OUT/.vhost_live"
+  [ -n "$l_exp" ] && finding HIGH WEB-VH-CERT-01 Web "Sertifikat vhost sudah kedaluwarsa" "$l_exp" "Perbarui sertifikat vhost tersebut segera."
+  [ -n "$l_soon" ] && finding MEDIUM WEB-VH-CERT-02 Web "Sertifikat vhost kedaluwarsa < 30 hari" "$l_soon" "Perbarui sertifikat dan pasang monitoring masa berlaku."
+  [ -n "$l_mis" ] && finding MEDIUM WEB-VH-CERT-03 Web "Sertifikat tidak cocok dengan nama vhost (SNI)" "$l_mis" \
+    "Pasang sertifikat yang SAN-nya mencakup ServerName/ServerAlias tersebut, atau hapus alias yang tidak dipakai."
+  [ -n "$l_old" ] && finding MEDIUM WEB-VH-TLS-01 Web "Vhost menerima TLS 1.0/1.1" "$l_old" "SSLProtocol -all +TLSv1.2 +TLSv1.3 pada vhost tersebut."
+  [ -n "$l_weak" ] && finding MEDIUM WEB-VH-TLS-02 Web "Vhost menerima cipher lemah (RC4/DES/3DES/NULL/EXPORT)" "$l_weak" \
+    "Pakai cipher ECDHE + AES-GCM/CHACHA20 (profil Mozilla intermediate) pada vhost tersebut."
+  [ -n "$l_hdr" ] && finding LOW WEB-VH-HDR-01 Web "Security header belum lengkap per vhost" "$l_hdr" \
+    "Tambahkan di vhost: Header always set Strict-Transport-Security \"max-age=31536000\" / X-Frame-Options SAMEORIGIN / X-Content-Type-Options nosniff."
+  [ -n "$l_ban" ] && finding LOW WEB-VH-BANNER-01 Web "Vhost membocorkan versi/teknologi (Server/X-Powered-By)" "$l_ban" \
+    "ServerTokens Prod, ServerSignature Off, Header unset X-Powered-By (Nginx: server_tokens off; proxy_hide_header X-Powered-By)."
+  [ -n "$l_http" ] && finding LOW WEB-VH-HTTP-01 Web "Vhost HTTP tanpa redirect ke HTTPS" "$l_http" "Redirect permanen ke https:// kecuali memang hanya untuk health check internal."
+  [ -n "$l_trace" ] && finding LOW WEB-VH-TRACE-01 Web "Metode TRACE diizinkan pada vhost" "$l_trace" "TraceEnable off."
+  return 0
+}
+
 analyze_web_and_logs() {
   [ -s "$OUT/.webfiles" ] || [ -s "$OUT/.applogs" ] || return 0
   if [ -z "$PY" ]; then
@@ -2020,12 +2111,12 @@ analyze_web_and_logs() {
   local mb=40; [ "$SAFE" -eq 1 ] && mb=5
   touch "$OUT/.webfiles" "$OUT/.applogs"
   log "Analisis reverse proxy, lokasi log, dan jejak serangan di access log (maks $mb MB/file)"
-  timeout 900 "$PY" - "$HOST" "$OUT/.webfiles" "$OUT/.applogs" "$RAW" "$FINDINGS" "$mb" 2>>"$RAW/web_analyzer_errors.txt" <<'PYEOF' >&2
+  timeout 900 "$PY" - "$HOST" "$OUT/.webfiles" "$OUT/.applogs" "$RAW" "$FINDINGS" "$mb" "$NO_NET" "$OUT/.vhost_live" 2>>"$RAW/web_analyzer_errors.txt" <<'PYEOF' | while IFS= read -r l; do log "$l"; done
 # -*- coding: utf-8 -*-
 # Analisis config web (Apache/Nginx) + lokasi log + jejak serangan di access log.
-# argv: host webfiles applogs outdir findings_csv maxmb
+# argv: host webfiles applogs outdir findings_csv maxmb [no_net] [vhost_live_out]
 from __future__ import print_function, unicode_literals
-import sys, os, re, io, glob, time, gzip, collections
+import sys, os, re, io, glob, time, gzip, collections, fnmatch
 
 host, webfiles, applogs, outd, find_out, maxmb = sys.argv[1:7]
 MAXB = int(maxmb) * 1024 * 1024
@@ -2119,8 +2210,16 @@ CFGL = []      # (inst, file, line, text) untuk cek per-baris
 COMM = []      # (file, line, comment, next_require_ip_line)
 
 
+NO_NET = len(sys.argv) > 7 and sys.argv[7] == '1'
+VLIVE = sys.argv[8] if len(sys.argv) > 8 else ''
+GL = {}        # instance -> vhost global (server config)
+DEFS = {}      # ServerRoot -> {VAR: nilai} dari Define dan envvars (Ubuntu/Debian)
+BYPASS = []    # kandidat uji curl: (judul, vhost, path, catatan)
+
+
 def new_vh(name, iname, f, n):
-    v = {'name': name, 'inst': iname, 'file': f, 'line': n, 'locs': [], 'maps': [], 'excl': [], 'bal': {}}
+    v = {'name': name, 'inst': iname, 'file': f, 'line': n, 'locs': [], 'maps': [], 'excl': [], 'bal': {},
+         'alias': [], 'pacl': [], 'ssl': False, 'encsl': None, 'addr': ''}
     VH.append(v)
     return v
 
@@ -2130,70 +2229,136 @@ def restricted_reqs(reqs):
     return bool(hard), hard
 
 
+def load_envvars(root):
+    """/etc/apache2/envvars (Ubuntu/Debian): export APACHE_LOG_DIR=/var/log/apache2$SUFFIX"""
+    env = {}
+    for l in rd(os.path.join(root or '/', 'envvars')):
+        m = re.match(r'^\s*(?:export\s+)?([A-Z_][A-Z0-9_]*)=(.*)$', l)
+        if m:
+            val = m.group(2).strip().strip('"\'')
+            val = re.sub(r'\$\{?SUFFIX\}?', '', val)
+            if '$' not in val:
+                env[m.group(1)] = val
+    return env
+
+
+def subst(s, root):
+    d = DEFS.get(root, {})
+    for _ in range(5):
+        m = re.search(r'\$\{([^}]+)\}', s)
+        if not m or m.group(1) not in d:
+            break
+        s = s[:m.start()] + d[m.group(1)] + s[m.end():]
+    return s
+
+
+def inc_targets(arg, root):
+    a = subst(arg.strip().strip('"\''), root)
+    if not a.startswith('/'):
+        a = os.path.join(root or '/', a)
+    if os.path.isdir(a):
+        a = os.path.join(a, '*')
+    return sorted(x for x in glob.glob(a) if os.path.isfile(x))
+
+
+LOCTAGS = ('location', 'locationmatch')
+
+
 def parse_apache(iname, d):
     gl = new_vh('(global)', iname, '-', 0)
-    for f in d['files']:
-        cur = gl
-        stack = []           # (tag, loc_dict|None)
-        loc = None
-        pend_comment = None
+    GL[iname] = gl
+    root = d['root']
+    DEFS.setdefault(root, {}).update(load_envvars(root))
+    st = {'cur': gl, 'stack': [], 'loc': None, 'pacl': None, 'conds': [], 'pend': None}
+    done = set()
+
+    def cur_obj(tags):
+        for tg, o in reversed(st['stack']):
+            if tg in tags and o is not None:
+                return o
+        return None
+
+    def walk(f, depth):
+        if f in done or depth > 25:
+            return
+        done.add(f)
         for n, t in lines_of(f):
             if not t:
                 continue
             if t.startswith('#'):
-                pend_comment = (f, n, t)
+                st['pend'] = (f, n, t)
                 continue
             CFGL.append((iname, f, n, t))
-            tl = t.lower()
+            cur = st['cur']
             m = re.match(r'^<\s*(/)?\s*([a-z]+)\s*([^>]*)>', t, re.I)
             if m:
                 close, tag, arg = m.group(1), m.group(2).lower(), m.group(3).strip().strip('"\'')
                 if not close:
                     if tag == 'virtualhost':
-                        cur = new_vh('', iname, f, n)
-                        cur['addr'] = arg
-                        stack.append((tag, None))
-                    elif tag in ('location', 'locationmatch'):
+                        v = new_vh('', iname, f, n)
+                        v['addr'] = arg
+                        st['cur'] = v
+                        st['stack'].append((tag, None))
+                    elif tag in LOCTAGS:
                         rx = tag == 'locationmatch' or arg.startswith('~')
-                        loc = {'path': arg.lstrip('~ ').strip('"\''), 'rx': rx, 'reqs': [], 'file': f, 'line': n}
-                        cur['locs'].append(loc)
-                        stack.append((tag, loc))
-                    elif tag == 'proxy' and arg.lower().startswith('balancer://'):
+                        lo = {'path': arg.lstrip('~ ').strip('"\''), 'rx': rx, 'reqs': [], 'file': f, 'line': n}
+                        cur['locs'].append(lo)
+                        st['stack'].append((tag, lo))
+                        st['loc'] = lo
+                    elif tag in ('proxy', 'proxymatch') and arg.lower().startswith('balancer://'):
                         cur['_bal'] = arg.rstrip('/')
                         cur['bal'].setdefault(cur['_bal'], [])
-                        stack.append((tag, None))
+                        st['stack'].append((tag, None))
+                    elif tag in ('proxy', 'proxymatch'):
+                        pa = {'pat': arg.lstrip('~ '), 'rx': tag == 'proxymatch' or arg.startswith('~'),
+                              'reqs': [], 'file': f, 'line': n}
+                        cur['pacl'].append(pa)
+                        st['stack'].append((tag, pa))
+                        st['pacl'] = pa
                     else:
-                        stack.append((tag, None))
+                        st['stack'].append((tag, None))
                 else:
-                    while stack:
-                        tg, lo = stack.pop()
+                    while st['stack']:
+                        tg, _ = st['stack'].pop()
                         if tg == tag:
                             break
                     if tag == 'virtualhost':
-                        cur = gl
-                    if tag in ('location', 'locationmatch'):
-                        loc = None
-                        for tg, lo in reversed(stack):
-                            if lo is not None:
-                                loc = lo
-                                break
-                    if tag == 'proxy':
+                        st['cur'] = gl
+                        st['conds'] = []
+                    st['loc'] = cur_obj(LOCTAGS)
+                    st['pacl'] = cur_obj(('proxy', 'proxymatch'))
+                    if tag in ('proxy', 'proxymatch'):
                         cur.pop('_bal', None)
                 continue
             tk = toks(t)
             if not tk:
                 continue
             dname = tk[0].lower()
-            if dname in ('servername',) and len(tk) > 1 and cur is not gl and not cur['name']:
-                cur['name'] = tk[1]
-            elif dname in ('require', 'allow', 'deny', 'satisfy', 'authtype') and loc is not None:
-                loc['reqs'].append(' '.join(tk))
-                if dname == 'require' and len(tk) > 1 and tk[1].lower() == 'ip' and pend_comment:
-                    COMM.append((pend_comment[0], pend_comment[1], pend_comment[2], n, ' '.join(tk[2:])))
+            loc, pacl = st['loc'], st['pacl']
+            if dname in ('include', 'includeoptional') and len(tk) > 1:
+                for x in inc_targets(tk[1], root):
+                    walk(x, depth + 1)
+            elif dname == 'define' and len(tk) > 1:
+                DEFS[root][tk[1]] = tk[2] if len(tk) > 2 else ''
+            elif dname == 'servername' and len(tk) > 1 and cur is not gl and not cur['name']:
+                cur['name'] = subst(tk[1], root)
+            elif dname == 'serveralias' and cur is not gl:
+                cur['alias'] += [subst(a, root) for a in tk[1:]]
+            elif dname == 'sslengine' and len(tk) > 1 and tk[1].lower() == 'on':
+                cur['ssl'] = True
+            elif dname == 'allowencodedslashes' and len(tk) > 1:
+                cur['encsl'] = (tk[1], f, n)
+            elif dname in ('require', 'allow', 'deny', 'satisfy', 'authtype') and (loc is not None or pacl is not None):
+                (loc if loc is not None else pacl)['reqs'].append(' '.join(tk))
+                if dname == 'require' and len(tk) > 1 and tk[1].lower() == 'ip' and st['pend']:
+                    p = st['pend']
+                    COMM.append((p[0], p[1], p[2], n, ' '.join(tk[2:])))
             elif dname == 'balancermember' and len(tk) > 1 and cur.get('_bal'):
                 cur['bal'][cur['_bal']].append(tk[1])
             elif dname in ('proxypass', 'proxypassmatch'):
                 args = [a for a in tk[1:] if '=' not in a or a.startswith(('http', 'ajp', 'ws', 'balancer', 'fcgi', 'h2', 'unix'))]
+                args = [a for a in args if a.lower() not in ('nocanon', 'interpolate', 'noquery')]
+                nocanon = any(a.lower() == 'nocanon' for a in tk[1:])
                 if loc is not None and len(args) >= 1:
                     front, back = loc['path'], args[0]
                     kind = 'ppm' if loc['rx'] else 'pp'
@@ -2205,22 +2370,43 @@ def parse_apache(iname, d):
                 if back == '!':
                     cur['excl'].append((front, kind))
                 else:
-                    cur['maps'].append({'front': front, 'back': back, 'kind': kind, 'loc': loc, 'file': f, 'line': n})
-            elif dname == 'rewriterule' and len(tk) >= 3 and re.search(r'\[[^\]]*\bP\b', ' '.join(tk[3:]), re.I):
-                cur['maps'].append({'front': tk[1], 'back': tk[2], 'kind': 'rw', 'loc': loc, 'file': f, 'line': n})
+                    cur['maps'].append({'front': front, 'back': subst(back, root), 'kind': kind, 'loc': loc,
+                                        'file': f, 'line': n, 'nocanon': nocanon})
+            elif dname == 'rewritecond':
+                st['conds'].append(' '.join(tk))
+            elif dname == 'rewriterule' and len(tk) >= 3:
+                flags = ' '.join(tk[3:])
+                ipc = [c for c in st['conds'] if re.search(r'REMOTE_ADDR|X-Forwarded-For|\bexpr\b.*-ipmatch', c, re.I)]
+                if re.search(r'\[[^\]]*\bP\b', flags, re.I):
+                    cur['maps'].append({'front': tk[1], 'back': subst(tk[2], root), 'kind': 'rw', 'loc': loc,
+                                        'file': f, 'line': n, 'cond_ip': ipc})
+                elif ipc and re.search(r'\[[^\]]*\bF\b', flags, re.I):
+                    lo = {'path': tk[1], 'rx': True, 'reqs': ['RewriteCond ' + '; '.join(ipc)[:120] + ' -> [F]'],
+                          'file': f, 'line': n}
+                    cur['locs'].append(lo)
+                st['conds'] = []
             elif dname in ('errorlog', 'customlog', 'transferlog') and len(tk) > 1:
-                LOGS.append((iname, cur['name'] or cur.get('addr', '(global)'), dname, tk[1], tk[2] if len(tk) > 2 else '', f, n, d['root']))
+                LOGS.append((iname, cur['name'] or cur.get('addr') or '(global)', dname, tk[1],
+                             tk[2] if len(tk) > 2 else '', f, n, root))
             if dname != 'require':
-                pend_comment = None if dname not in ('require',) else pend_comment
+                st['pend'] = None
+
+    files = d['files']
+    if files:
+        walk(files[0], 0)                 # file utama: Include diikuti di tempat (konteks vhost terjaga)
+    for f in files[1:]:
+        if f not in done:                 # cadangan: file yang tidak terjangkau lewat Include
+            st.update({'cur': gl, 'stack': [], 'loc': None, 'pacl': None, 'conds': []})
+            walk(f, 0)
 
 
 def parse_nginx(iname, d):
     gl = new_vh('(global)', iname, '-', 0)
+    GL[iname] = gl
     for f in d['files']:
         stack = []
         cur, loc = gl, None
         pend_comment = None
-        text = []
         for n, l in enumerate(rd(f), 1):
             s = l.strip()
             if s.startswith('#'):
@@ -2230,7 +2416,6 @@ def parse_nginx(iname, d):
             if not s:
                 continue
             CFGL.append((iname, f, n, s))
-            # pisahkan per ; { }
             for part in re.findall(r'[^;{}]+[;{}]|[{}]', s):
                 part = part.strip()
                 if part == '}':
@@ -2267,6 +2452,13 @@ def parse_nginx(iname, d):
                     continue
                 if dn == 'server_name' and len(tk) > 1 and cur is not gl and not cur['name']:
                     cur['name'] = tk[1]
+                    cur['alias'] += tk[2:]
+                elif dn == 'listen' and len(tk) > 1 and cur is not gl:
+                    cur['addr'] = (cur['addr'] + ' ' + tk[1]).strip()
+                    if 'ssl' in [x.lower() for x in tk[2:]]:
+                        cur['ssl'] = True
+                    if 'default_server' in [x.lower() for x in tk[2:]]:
+                        cur['ngx_default'] = True
                 elif dn in ('allow', 'deny', 'auth_basic', 'auth_request', 'satisfy') and loc is not None:
                     if not (dn == 'auth_basic' and len(tk) > 1 and tk[1] == 'off'):
                         loc['reqs'].append(' '.join(tk))
@@ -2285,10 +2477,52 @@ for iname, d in inst.items():
     (parse_apache if d['kind'] == 'apache' else parse_nginx)(iname, d)
 
 
+# ------------------------------------------------------- identitas backend (resolve)
+HOSTS = {}
+for l in rd('/etc/hosts'):
+    l = re.sub(r'#.*', '', l).split()
+    if len(l) >= 2:
+        for h in l[1:]:
+            HOSTS.setdefault(h.lower(), l[0])
+RCACHE = {}
+
+
+def resolve(h):
+    h = h.lower().strip('[]')
+    if h in RCACHE:
+        return RCACHE[h]
+    r = h
+    if is_loop(h):
+        r = '127.0.0.1'
+    elif re.match(r'^\d+\.\d+\.\d+\.\d+$', h) or ':' in h:
+        r = h
+    elif h in HOSTS:
+        r = '127.0.0.1' if is_loop(HOSTS[h]) else HOSTS[h]
+    elif not NO_NET:
+        try:
+            import subprocess
+            o = subprocess.check_output(['timeout', '3', 'getent', 'hosts', h], stderr=subprocess.STDOUT)
+            o = o.decode('utf-8', 'replace').split()
+            if o:
+                r = o[0]
+        except Exception:
+            pass
+    RCACHE[h] = r
+    return r
+
+
+def bkey(up):
+    return (resolve(up[1]), up[2])
+
+
 # ------------------------------------------------------- pemetaan proxy & akses
 def loc_restricted_for(v, path):
-    """Location dengan pembatasan yang mencakup path (prefix ala <Location>, atau regex)."""
-    for lo in v['locs']:
+    """<Location>/<LocationMatch>/RewriteRule [F] (vhost ini + server config) yang membatasi path."""
+    locs = list(v['locs'])
+    g = GL.get(v['inst'])
+    if g is not None and g is not v:
+        locs += g['locs']
+    for lo in locs:
         r, hard = restricted_reqs(lo['reqs'])
         if not r:
             continue
@@ -2303,6 +2537,26 @@ def loc_restricted_for(v, path):
                 return lo, hard
         elif path.startswith(lo['path']):
             return lo, hard
+    return None, []
+
+
+def proxy_restricted(v, url):
+    """<Proxy "http://backend/*"> / <ProxyMatch> dengan Require (vhost ini + server config)."""
+    pas = list(v['pacl'])
+    g = GL.get(v['inst'])
+    if g is not None and g is not v:
+        pas += g['pacl']
+    for pa in pas:
+        r, hard = restricted_reqs(pa['reqs'])
+        if not r:
+            continue
+        pat = pa['pat']
+        try:
+            ok = re.search(pat, url) if pa['rx'] else (pat == '*' or fnmatch.fnmatch(url, pat) or url.startswith(pat.rstrip('*')))
+        except re.error:
+            ok = False
+        if ok:
+            return pa, hard
     return None, []
 
 
@@ -2329,17 +2583,25 @@ def backends(v, back):
 
 ROWS, PUB, RES = [], [], []
 for v in VH:
-    vname = v['name'] or v.get('addr', '(global)')
+    vname = v['name'] or v.get('addr') or '(global)'
     for mp in v['maps']:
         lo = mp['loc']
+        hard = []
         if lo is not None:
             r, hard = restricted_reqs(lo['reqs'])
             rl = lo if r else None
         else:
-            rl, hard = loc_restricted_for(v, mp['front']) if mp['kind'] == 'pp' else (None, [])
+            rl, hard = loc_restricted_for(v, mp['front']) if mp['kind'] in ('pp', 'exact') else (None, [])
+        if rl is None and mp.get('cond_ip'):
+            rl, hard = mp, ['RewriteCond ' + '; '.join(mp['cond_ip'])[:150]]
+        if rl is None:
+            pa, h2 = proxy_restricted(v, mp['back'])
+            if pa is not None:
+                rl, hard = pa, ['<Proxy %s> ' % pa['pat'] + '; '.join(h2)]
         acc = ('DIBATASI: ' + '; '.join(hard)[:160]) if rl else 'PUBLIK'
         for b in backends(v, mp['back']):
-            ROWS.append((v['inst'], vname, mp['kind'], mp['front'], b, acc, '%s:%d' % (mp['file'], mp['line'])))
+            ROWS.append((v['inst'], vname, mp['kind'] + (' nocanon' if mp.get('nocanon') else ''), mp['front'], b, acc,
+                         '%s:%d' % (mp['file'], mp['line'])))
             ent = dict(mp, vh=v, vname=vname, b=b, up=url_parts(b))
             if ent['up'] is None:
                 continue
@@ -2348,22 +2610,20 @@ for v in VH:
 
 def effective(v, path):
     """Mapping pertama (urutan config) yang menangani path di vhost v."""
-    best = None
     for mp in v['maps']:
         if mp['kind'] == 'pp' and pmatch(mp['front'], path):
-            if mp['loc'] is not None:      # ProxyPass di dalam <Location>: prefix string
-                if not path.startswith(mp['front']):
-                    continue
+            if mp['loc'] is not None and not path.startswith(mp['front']):
+                continue
             return mp
         if mp['kind'] == 'exact' and mp['front'] == path:
             return mp
-        if mp['kind'] in ('ppm',):
+        if mp['kind'] in ('ppm', 'rw'):
             try:
                 if re.search(mp['front'], path):
                     return mp
             except re.error:
                 pass
-    return best
+    return None
 
 
 def ngx_backend_path(mp, path):
@@ -2376,45 +2636,275 @@ def ngx_backend_path(mp, path):
     return up[3] + path[len(mp['front']):]
 
 
+def close_paren(s, i):
+    dep, k = 0, i
+    while k < len(s):
+        c = s[k]
+        if c == '\\':
+            k += 2
+            continue
+        if c == '(':
+            dep += 1
+        elif c == ')':
+            dep -= 1
+            if dep == 0:
+                return k
+        k += 1
+    return -1
+
+
+def regex_front(pat, cap):
+    """Bangun path depan yang cocok dengan regex publik dan menghasilkan capture pertama = cap."""
+    m = re.search(r'(?<!\\)\((?!\?)', pat)
+    if not m:
+        lit = pat
+        cap = ''
+    else:
+        e = close_paren(pat, m.start())
+        if e < 0:
+            return None
+        lit = pat[:m.start()] + '\x00' + pat[e + 1:]
+    lit = re.sub(r'^\^', '', lit)
+    lit = re.sub(r'\$$', '', lit)
+    lit = re.sub(r'\(\?:?[^)]*\)\??', '', lit)       # grup non-capture/opsional dibuang
+    lit = re.sub(r'(?<!\\)[?*+]|\{\d+(,\d*)?\}', '', lit)
+    lit = re.sub(r'\\(.)', r'\1', lit)
+    if re.search(r'[\[\]|]', lit):
+        return None
+    return lit.replace('\x00', cap)
+
+
+def expand_back(mp, mm):
+    tpl = re.sub(r'\$(\d)', r'\\\1', mp['b'])
+    try:
+        return mm.expand(tpl)
+    except Exception:
+        return None
+
+
+def blocked_on(v, path, p):
+    lo, _ = loc_restricted_for(v, path)
+    if lo is not None or excluded(v, path):
+        return True
+    eff = effective(v, path)
+    return eff is not None and eff is not p and eff.get('front') != p['front']
+
+
+def report_bypass(p, cand, r):
+    key = (r['vname'], r['front'], p['vname'], cand)
+    if key in seen:
+        return
+    seen.add(key)
+    same = p['up'][1] != r['up'][1]
+    fnd('HIGH', 'WEB-PROXY-BYPASS-01', 'Web',
+        'Pembatasan akses reverse proxy bisa dilewati lewat path publik lain',
+        '%s%s (publik, %s:%d) -> %s; backend yang sama di %s%s dibatasi (%s:%d)%s' % (
+            p['vname'], cand, p['file'], p['line'], r['b'], r['vname'], r['front'], r['file'], r['line'],
+            ' [nama backend beda, alamat sama: %s]' % resolve(r['up'][1]) if same else ''),
+        'Pencocokan prefix/regex meneruskan sisa path ke backend. Ubah mapping publik menjadi exact '
+        '(Apache: ProxyPassMatch "^/path$" url; Nginx: location = /path) dan/atau tambahkan <Location "/path/"> Require all denied. '
+        'Uji dari IP di luar whitelist (raw/web_bypass_tests.txt): harus 403/404.')
+    BYPASS.append(('bypass ' + r['vname'] + r['front'], p['vh'], cand, 'path ini publik tapi tembus ke backend yang dibatasi'))
+
+
 seen = set()
 for r in RES:
     rs, rh, rp, rpath = r['up']
+    rps = rpath.split('$')[0]
+    rkey = bkey(r['up'])
     for p in PUB:
-        if p['kind'] not in ('pp',):
+        if bkey(p['up']) != rkey:
             continue
         ps, phh, pp_, ppath = p['up']
-        if (rh, rp) != (phh, pp_):
-            continue
-        if p.get('ngx'):
-            base = ppath if ppath else p['front']
-            if not pmatch(base, rpath):
-                continue
-            cand = p['front'] + rpath[len(base):] if ppath else rpath
-        else:
-            if not pmatch(ppath, rpath):
-                continue
-            cand = p['front'] + rpath[len(ppath):]
-        cand = re.sub(r'/{2,}', '/', cand)
-        if cand == r['front'] and p['vh'] is r['vh']:
-            continue
         v = p['vh']
-        lo, _ = loc_restricted_for(v, cand)
-        if lo is not None or excluded(v, cand):
+        if p['kind'] == 'pp':
+            if p.get('ngx'):
+                base = ppath if ppath else p['front']
+                if not pmatch(base, rps):
+                    continue
+                cand = p['front'] + rps[len(base):] if ppath else rps
+            else:
+                if not pmatch(ppath, rps):
+                    continue
+                cand = p['front'] + rps[len(ppath):]
+            cand = re.sub(r'/{2,}', '/', cand)
+            if cand == r['front'] and p['vh'] is r['vh']:
+                continue
+            if blocked_on(v, cand, p):
+                continue
+            report_bypass(p, cand, r)
+        elif p['kind'] in ('ppm', 'rw'):
+            tps = ppath.split('$')[0]
+            if '$' not in ppath:
+                if tps.rstrip('/') != rps.rstrip('/'):
+                    continue
+                need = ''
+            else:
+                if not (tps in ('', '/') or pmatch(tps, rps) or rps.startswith(tps)):
+                    continue
+                need = rps[len(tps):]
+            cand = regex_front(p['front'], need)
+            if not cand:
+                continue
+            if not cand.startswith('/'):
+                cand = '/' + cand
+            try:
+                mm = re.search(p['front'], cand)
+            except re.error:
+                continue
+            if not mm:
+                continue
+            exp = expand_back(p, mm)
+            eu = url_parts(exp) if exp else None
+            if not eu or not (eu[3] == rps or pmatch(rps.rstrip('/') or '/', eu[3]) or eu[3].rstrip('/') == rps.rstrip('/')):
+                continue
+            if cand == r['front'] and p['vh'] is r['vh']:
+                continue
+            if blocked_on(v, cand, p):
+                continue
+            report_bypass(p, cand, r)
+
+
+# ------------------------------------------------- normalisasi path / trik encoding
+nc = ['%s%s -> %s (%s:%d)' % (p['vname'], p['front'], p['b'], p['file'], p['line']) for p in PUB + RES if p.get('nocanon')]
+if nc:
+    fnd('MEDIUM', 'WEB-PROXY-NORM-01', 'Web', 'ProxyPass memakai nocanon (URL mentah diteruskan ke backend)',
+        '; '.join(nc[:8]),
+        'nocanon meneruskan %2e%2e/%2f apa adanya sehingga pembatasan <Location> bisa dilewati di backend. Hapus nocanon '
+        'kecuali aplikasi benar-benar butuh, dan batasi path sensitif di backend juga.')
+es = []
+for v in VH:
+    if v['encsl'] and v['encsl'][0].lower() in ('on', 'nodecode') and (v['maps'] or GL.get(v['inst'], {}).get('maps')):
+        es.append('%s AllowEncodedSlashes %s (%s:%d)' % (v['name'] or v.get('addr') or '(global)', v['encsl'][0], v['encsl'][1], v['encsl'][2]))
+if es:
+    fnd('LOW', 'WEB-PROXY-NORM-02', 'Web', 'AllowEncodedSlashes aktif pada vhost reverse proxy', '; '.join(es[:8]),
+        'Dengan %2F diizinkan, path /a%2F..%2Fadmin bisa lolos pencocokan <Location> lalu dinormalisasi backend. '
+        'Pakai default (Off) kecuali dibutuhkan, dan uji path sensitif dengan %2F.')
+obs = []
+for p in PUB + RES:
+    if p.get('ngx') and p['kind'] == 'pp' and p['front'] not in ('/', '') and not p['front'].endswith('/') \
+            and p['up'][3].endswith('/'):
+        obs.append(p)
+        BYPASS.append(('nginx off-by-slash ' + p['front'], p['vh'], p['front'] + '../', 'harus 400/404, bukan isi folder induk backend'))
+if obs:
+    fnd('MEDIUM', 'WEB-PROXY-NORM-03', 'Web', 'Nginx location tanpa garis miring akhir + proxy_pass ber-URI (off-by-slash)',
+        '; '.join('%s location %s -> %s (%s:%d)' % (p['vname'], p['front'], p['b'], p['file'], p['line']) for p in obs[:8]),
+        'Request /api../x diteruskan menjadi /api/../x di backend (traversal). Samakan garis miring: location /api/ { proxy_pass http://b/api/; }.')
+carve = []
+for v in VH:
+    pubs = [p for p in PUB if p['vh'] is v and p['kind'] == 'pp' and p['loc'] is None]
+    for lo in v['locs']:
+        r_, hard = restricted_reqs(lo['reqs'])
+        if not r_ or lo['rx'] or lo.get('exact') or any(mp['loc'] is lo for mp in v['maps']):
             continue
-        eff = effective(v, cand)
-        if eff is not None and eff is not p and eff.get('front') != p['front']:
+        for p in pubs:
+            lp = lo['path']
+            if lp.rstrip('/') == p['front'].rstrip('/') or not pmatch(p['front'].rstrip('/') or '/', lp.rstrip('/')):
+                continue
+            carve.append((v, p, lo))
+            segs = lp.rstrip('/').rsplit('/', 1)
+            tail = '/' if lp.endswith('/') else ''
+            tests = [segs[0] + '/x/..;/' + segs[1] + tail, lp.rstrip('/') + ';x' + tail]
+            if lp.endswith('/'):
+                tests.append(lp.rstrip('/'))
+            for t in tests:
+                BYPASS.append(('normalisasi ' + lp, v, t, 'pembatasan <Location %s> di dalam ProxyPass publik %s' % (lp, p['front'])))
+            break
+if carve:
+    fnd('MEDIUM', 'WEB-PROXY-NORM-04', 'Web',
+        'Pembatasan <Location> berada di dalam mapping proxy publik (rawan bypass ..;/ dan ;param di backend Java)',
+        '; '.join('%s <Location %s> (%s:%d) di dalam ProxyPass %s -> %s' % (v['name'] or v.get('addr'), lo['path'], lo['file'], lo['line'],
+                                                                          p['front'], p['b']) for v, p, lo in carve[:8]),
+        'Tomcat/Undertow/Spring menormalisasi /a/x/..;/admin dan /admin;x menjadi /admin, sedangkan Apache tidak mencocokkannya ke <Location>. '
+        'Pisahkan path sensitif ke ProxyPass sendiri di dalam <Location> yang dibatasi (letakkan sebelum mapping publik), '
+        'atau tolak ";" dan "..;" (RewriteRule "[;]" - [F]). Uji perintah di raw/web_bypass_tests.txt.')
+
+
+# ------------------------------------------------- vhost default per alamat:port
+def addr_tokens(v):
+    out = []
+    for a in (v.get('addr') or '').split():
+        a = a.strip()
+        if not a:
             continue
-        key = (r['vname'], r['front'], p['vname'], cand)
-        if key in seen:
-            continue
-        seen.add(key)
-        fnd('HIGH', 'WEB-PROXY-BYPASS-01', 'Web',
-            'Pembatasan akses reverse proxy bisa dilewati lewat path publik lain',
-            '%s%s (publik, %s:%d) -> %s; backend yang sama di %s%s dibatasi (%s:%d)' % (
-                p['vname'], cand, p['file'], p['line'], r['b'], r['vname'], r['front'], r['file'], r['line']),
-            'ProxyPass memakai pencocokan prefix: sisa path ikut diteruskan ke backend. Ubah mapping publik menjadi exact '
-            '(Apache: ProxyPassMatch "^/path$" url; Nginx: location = /path) dan/atau tambahkan <Location "/path/"> Require all denied. '
-            'Uji dengan curl dari IP di luar whitelist: harus 403.')
+        m = re.match(r'^\[?([^\]]*?)\]?(?::(\d+))?$', a) if a.count(':') <= 1 or a.startswith('[') else None
+        if re.match(r'^\d+$', a):
+            ip, port = '*', a
+        elif m:
+            ip, port = m.group(1) or '*', m.group(2) or ('443' if v['ssl'] else '80')
+        else:
+            ip, port = a, '443' if v['ssl'] else '80'
+        out.append((ip, port))
+    return out
+
+
+DEFV = collections.OrderedDict()
+for v in VH:
+    if v is GL.get(v['inst']):
+        continue
+    for ip, port in addr_tokens(v):
+        k = (v['inst'], ip, port)
+        if v.get('ngx_default') or k not in DEFV:
+            DEFV[k] = v
+dpub = []
+for (iname, ip, port), v in DEFV.items():
+    pm = [p for p in PUB if p['vh'] is v]
+    if pm:
+        dpub.append('%s %s:%s -> %s (%s)' % (iname, ip, port, v['name'] or '(tanpa ServerName)',
+                                           ', '.join(sorted(set(p['front'] for p in pm))[:6])))
+if dpub:
+    fnd('LOW', 'WEB-VHOST-01', 'Web', 'Vhost default (akses via IP / Host tak dikenal) mem-proxy path publik',
+        '; '.join(dpub[:8]),
+        'Request yang Host-nya tidak cocok dengan ServerName mana pun jatuh ke vhost pertama untuk alamat:port itu. '
+        'Jadikan vhost pertama sebagai "catch-all" yang menolak (Require all denied / return 444) supaya akses via IP '
+        'atau Host palsu tidak mencapai backend.')
+
+
+# ------------------------------------------------- target uji live per vhost (SNI)
+def vh_target(v):
+    names = [x for x in [v['name']] + v['alias'] if x and '*' not in x and not x.startswith('$')]
+    toks_ = addr_tokens(v)
+    return names, toks_
+
+
+if VLIVE:
+    with io.open(VLIVE, 'w', encoding='utf-8') as fo:
+        seen_t = set()
+        for v in VH:
+            if v is GL.get(v['inst']) or not v['name']:
+                continue
+            names, at = vh_target(v)
+            for ip, port in at[:2]:
+                if ':' in ip:
+                    continue
+                tip = '127.0.0.1' if ip in ('*', '_default_', '0.0.0.0', '') else ip
+                for nm in names[:2]:
+                    t = (nm.lower(), tip, port)
+                    if t in seen_t:
+                        continue
+                    seen_t.add(t)
+                    fo.write('%s\t%s\t%s\t%d\n' % (nm, tip, port, 1 if (v['ssl'] or port == '443') else 0))
+
+
+def test_url(v, path):
+    names, at = vh_target(v)
+    ip, port = at[0] if at else ('*', '443' if v['ssl'] else '80')
+    sch = 'https' if (v['ssl'] or port == '443') else 'http'
+    h = names[0] if names else (ip if ip not in ('*', '_default_') else '<IP-SERVER>')
+    dp = (sch == 'https' and port == '443') or (sch == 'http' and port == '80')
+    return '%s://%s%s%s' % (sch, h, '' if dp else ':' + port, path)
+
+
+with io.open(os.path.join(outd, 'web_bypass_tests.txt'), 'w', encoding='utf-8') as fo:
+    fo.write('Uji manual kandidat bypass reverse proxy. Jalankan dari IP DI LUAR whitelist (mis. laptop/VPN lain).\n')
+    fo.write('Hasil aman: 403/404/400. Hasil 200/302 ke halaman backend = BYPASS, laporkan segera.\n')
+    fo.write('--path-as-is wajib supaya curl tidak menormalisasi ..;/ dan ../\n\n')
+    if not BYPASS:
+        fo.write('(tidak ada kandidat bypass dari analisis statis)\n')
+    for title, v, path, note in BYPASS[:80]:
+        fo.write('# %s  (%s)\n' % (title, note))
+        fo.write("curl -sk --path-as-is -o /dev/null -w '%%{http_code}  %%{url_effective}\\n' '%s'\n\n" % test_url(v, path))
+
 
 pub_root = [p for p in PUB if p['kind'] == 'pp' and p['up'][3] in ('', '/') and p['front'] not in ('/',)]
 for p in pub_root[:10]:
@@ -2496,7 +2986,7 @@ def log_path(val, root):
 
 ALOG = []      # (label, kind[access|error|app], template)
 for iname, vh, dn, val, fmt, f, n, root in LOGS:
-    p = log_path(val, root)
+    p = log_path(subst(val, root), root)
     kind = 'error' if 'error' in dn else 'access'
     if p:
         ALOG.append(('%s %s' % (iname, vh), kind, p, fmt, '%s:%d' % (f, n)))
@@ -2736,6 +3226,20 @@ with io.open(os.path.join(outd, 'web_proxy_analysis.txt'), 'w', encoding='utf-8'
     fo.write('(pp = ProxyPass prefix, ppm = regex, exact = nginx location =, rw = RewriteRule [P])\n\n')
     for r in ROWS:
         fo.write(' | '.join(r) + '\n')
+    fo.write('\nDaftar vhost: instance | alamat | ServerName | ServerAlias | ssl | default untuk | mapping publik/dibatasi | lokasi\n')
+    for v in VH:
+        if v is GL.get(v['inst']) and not v['maps'] and not v['locs']:
+            continue
+        dflt = ['%s:%s' % (k[1], k[2]) for k, dv in DEFV.items() if dv is v]
+        npub = len([p for p in PUB if p['vh'] is v])
+        nres = len([p for p in RES if p['vh'] is v])
+        fo.write(' | '.join([v['inst'], v.get('addr') or '-', v['name'] or '-', ' '.join(v['alias'][:6]) or '-',
+                             'ya' if v['ssl'] else '-', ', '.join(dflt) or '-', '%d/%d' % (npub, nres),
+                             '%s:%d' % (v['file'], v['line'])]) + '\n')
+    fo.write('\nResolusi nama backend (untuk deteksi crossing antar nama berbeda):\n')
+    for h, ip in sorted(RCACHE.items()):
+        if h != ip:
+            fo.write('  %s -> %s\n' % (h, ip))
 
 
 def q(s):
@@ -2748,7 +3252,7 @@ def q(s):
 with io.open(find_out, 'a', encoding='utf-8') as fo:
     for sev, cid, cat, title, ev, rec in FIND:
         fo.write(','.join(q(x) for x in (host, cat, cid, sev, title, ev, rec)) + '\n')
-print('web-analyzer: %d instance, %d vhost, %d mapping, %d lokasi log, %d temuan' % (len(inst), len(VH), len(ROWS), len(ALOG), len(FIND)))
+print('web-analyzer: %d instance, %d vhost, %d mapping, %d kandidat uji bypass, %d lokasi log, %d temuan' % (len(inst), len(VH), len(ROWS), len(BYPASS), len(ALOG), len(FIND)))
 PYEOF
   cp "$OUT/.webfiles" "$RAW/web_config_files.txt" 2>/dev/null
   cut -f1-3 "$OUT/.applogs" > "$RAW/app_log_targets.txt" 2>/dev/null
@@ -3910,6 +4414,7 @@ detect_and_check_roles() {
     esac
   done
   analyze_web_and_logs
+  web_live_vhosts
 }
 
 write_summary() {
@@ -5542,11 +6047,30 @@ PYEOF
 }
 
 
+# Prasyarat: catat alat yang tidak ada supaya analis tahu bagian mana yang terbatas
+preflight() {
+  local miss="" t
+  for t in ss ps awk sed find stat timeout tar sha256sum; do have "$t" || miss="$miss $t"; done
+  [ -n "$miss" ] && log "PERINGATAN: perintah dasar tidak ada:$miss (sebagian cek akan kosong)"
+  local opt="" lost=""
+  [ -z "$PY" ] && { opt="$opt python"; lost="$lost; inventaris library Java + SBOM (Trivy), analisis vhost/reverse proxy & log, evaluasi firewall per port, postur container, anonimisasi"; }
+  have unzip || [ -n "$PY" ] || { opt="$opt unzip"; lost="$lost; isi jar/war tidak bisa dibaca"; }
+  [ "$NO_NET" -eq 1 ] || { have curl || { opt="$opt curl"; lost="$lost; uji header/redirect/TRACE web"; }; have openssl || { opt="$opt openssl"; lost="$lost; uji TLS & sertifikat"; }; }
+  have nft || have iptables || { opt="$opt nft/iptables"; lost="$lost; ruleset firewall"; }
+  have rpm || have dpkg-query || { opt="$opt rpm/dpkg"; lost="$lost; daftar paket OS"; }
+  log "Python: ${PY:-TIDAK ADA}  unzip: $(have unzip && echo ya || echo tidak)  curl: $(have curl && echo ya || echo tidak)  openssl: $(have openssl && echo ya || echo tidak)"
+  if [ -n "$opt" ]; then
+    finding INFO SCRIPT-PRE-01 Script "Alat pendukung tidak tersedia, cakupan assessment berkurang" "tidak ada:$opt -> terlewat${lost#;}" \
+      "Hasil bagian tersebut kosong, bukan berarti aman. Bila diizinkan, pakai python bawaan OS (RHEL 8: /usr/libexec/platform-python sudah dideteksi otomatis) atau jalankan cek yang terlewat secara manual."
+  fi
+}
+
 main() {
   ask_paths
   log "Mulai assessment $HOST (assess.sh v$SCRIPT_VERSION)"
   [ "$SAFE" -eq 1 ] && log "Mode --safe: tanpa scan filesystem, tanpa request jaringan lokal, tanpa inventaris modules WildFly"
   echo 'host,category,check_id,severity,title,evidence,recommendation' > "$FINDINGS"
+  preflight
   build_container_map
   build_prune_expr
   check_os
