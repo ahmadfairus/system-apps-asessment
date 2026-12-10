@@ -1,7 +1,7 @@
 #!/bin/bash
 #==============================================================================
 # assess.sh - Assessment keamanan server (READ-ONLY), SATU script SATU output
-# Versi : 4.9   Target: CentOS/RHEL 7 (juga RHEL/Rocky/Alma 8-9)
+# Versi : 5.0   Target: CentOS/RHEL 7 (juga RHEL/Rocky/Alma 8-9)
 # Cakupan: OS, SSH, akun, hardening, port, filesystem, Apache/Nginx, MariaDB/
 #          MySQL, PostgreSQL, WildFly/JBoss, Tomcat, Spring Boot, Java lain,
 #          inventaris SEMUA library Java di SELURUH disk (jar/war/ear, termasuk
@@ -50,16 +50,35 @@
 #        uji live per vhost dengan SNI/Host (sertifikat, SAN, TLS, header);
 #        raw/web_bypass_tests.txt berisi perintah curl siap uji. Perbaikan: FP cipher
 #        TLS 1.3, ${APACHE_LOG_DIR} (envvars Ubuntu), curl lokal tanpa proxy env.
+# v5.0 : fokus jalur kebocoran memori aplikasi (FINTEL actuator/heapdump):
+#        - Actuator EFEKTIF saat runtime (jar + file eksternal + profil aktif + env +
+#          -D/--arg): context-path, base-path, management port/address, exposure;
+#          uji path yang benar (/<context>/actuator, Spring Boot 1.x /env), heapdump
+#          tidak pernah diminta. raw/sb_mgmt_effective.txt, raw/app_contexts.tsv
+#        - JVM: JMX remote di jaringan, agen Jolokia, file .hprof/core dump di disk,
+#          user JVM yang bisa login SSH (jcmd). WildFly: --read-only-server-config,
+#          konsol JBoss lama, Actuator di dalam WAR. Tomcat: AJP semua interface,
+#          webapp bawaan.
+#        - Analyzer proxy: akses dihitung seperti Apache (blok terakhir yang cocok,
+#          <Proxy> Order/Allow/Deny, Require di <If> = bersyarat, Require all granted
+#          + ip = publik, Include ACL di <RequireAny> diikuti berulang); temuan baru
+#          WEB-EXPOSE-ROOT/CTX, WEB-NO-MGMT-BLOCK, WEB-NO-PATHPARAM-BLOCK,
+#          WEB-BACKEND-DEAD (uji TCP), WEB-ACL-01 dari nama file ACL sementara;
+#          raw/web_proxy_map.tsv untuk korelasi lintas server.
+#        - Uji live path management lewat setiap vhost publik (kode status saja):
+#          raw/web_mgmt_probe.txt. Perburuan akses actuator/heapdump/konsol di semua
+#          access log termasuk arsip .gz s.d. 120 hari (ukuran respons): raw/web_mgmt_hunt.txt
 # Script ini TIDAK mengubah konfigurasi, TIDAK me-restart service, TIDAK
 # menginstal apa pun, dan nilai password/secret DISAMARKAN (****).
 #==============================================================================
 set -u
 umask 077
 
-SCRIPT_VERSION="4.9"
+SCRIPT_VERSION="5.0"
 APACHE_MIN="2.4.71"   # versi Apache aman minimal (untuk Apache hasil kompilasi sendiri); perbarui saat ada rilis keamanan
 OUTBASE="/tmp"
 SKIP_FS=0
+JCMD_USERS=""
 NO_NET=0
 SAFE=0
 ANON=0
@@ -2111,10 +2130,10 @@ analyze_web_and_logs() {
   local mb=40; [ "$SAFE" -eq 1 ] && mb=5
   touch "$OUT/.webfiles" "$OUT/.applogs"
   log "Analisis reverse proxy, lokasi log, dan jejak serangan di access log (maks $mb MB/file)"
-  timeout 900 "$PY" - "$HOST" "$OUT/.webfiles" "$OUT/.applogs" "$RAW" "$FINDINGS" "$mb" "$NO_NET" "$OUT/.vhost_live" 2>>"$RAW/web_analyzer_errors.txt" <<'PYEOF' | while IFS= read -r l; do log "$l"; done
+  timeout 900 "$PY" - "$HOST" "$OUT/.webfiles" "$OUT/.applogs" "$RAW" "$FINDINGS" "$mb" "$NO_NET" "$OUT/.vhost_live" "$OUT/.mgmt_probe" 2>>"$RAW/web_analyzer_errors.txt" <<'PYEOF' | while IFS= read -r l; do log "$l"; done
 # -*- coding: utf-8 -*-
 # Analisis config web (Apache/Nginx) + lokasi log + jejak serangan di access log.
-# argv: host webfiles applogs outdir findings_csv maxmb [no_net] [vhost_live_out]
+# argv: host webfiles applogs outdir findings_csv maxmb [no_net] [vhost_live_out] [mgmt_probe_out]
 from __future__ import print_function, unicode_literals
 import sys, os, re, io, glob, time, gzip, collections, fnmatch
 
@@ -2278,10 +2297,15 @@ def parse_apache(iname, d):
                 return o
         return None
 
-    def walk(f, depth):
-        if f in done or depth > 25:
+    def walk(f, depth, chain=()):
+        # File ACL yang di-Include berulang di beberapa <Location>/<RequireAny> harus dibaca ulang
+        # di setiap tempat; pencegah loop memakai rantai Include yang sedang dibuka.
+        if f in chain or depth > 25:
+            return
+        if f in done and st['loc'] is None and st['pacl'] is None:
             return
         done.add(f)
+        chain = chain + (f,)
         for n, t in lines_of(f):
             if not t:
                 continue
@@ -2337,7 +2361,7 @@ def parse_apache(iname, d):
             loc, pacl = st['loc'], st['pacl']
             if dname in ('include', 'includeoptional') and len(tk) > 1:
                 for x in inc_targets(tk[1], root):
-                    walk(x, depth + 1)
+                    walk(x, depth + 1, chain)
             elif dname == 'define' and len(tk) > 1:
                 DEFS[root][tk[1]] = tk[2] if len(tk) > 2 else ''
             elif dname == 'servername' and len(tk) > 1 and cur is not gl and not cur['name']:
@@ -2349,7 +2373,13 @@ def parse_apache(iname, d):
             elif dname == 'allowencodedslashes' and len(tk) > 1:
                 cur['encsl'] = (tk[1], f, n)
             elif dname in ('require', 'allow', 'deny', 'satisfy', 'authtype') and (loc is not None or pacl is not None):
-                (loc if loc is not None else pacl)['reqs'].append(' '.join(tk))
+                tgt = loc if loc is not None else pacl
+                tags = [tg for tg, _ in st['stack']]
+                cond = any(x in ('if', 'elseif', 'else') for x in tags)
+                txt = ' '.join(tk)
+                tgt['reqs'].append(('(bersyarat) ' if cond else '') + txt)
+                tgt.setdefault('rq', []).append({'t': txt.lower(), 'cond': cond, 'all': 'requireall' in tags,
+                                                 'none': 'requirenone' in tags, 'src': f, 'line': n})
                 if dname == 'require' and len(tk) > 1 and tk[1].lower() == 'ip' and st['pend']:
                     p = st['pend']
                     COMM.append((p[0], p[1], p[2], n, ' '.join(tk[2:])))
@@ -2382,6 +2412,7 @@ def parse_apache(iname, d):
                                         'file': f, 'line': n, 'cond_ip': ipc})
                 elif ipc and re.search(r'\[[^\]]*\bF\b', flags, re.I):
                     lo = {'path': tk[1], 'rx': True, 'reqs': ['RewriteCond ' + '; '.join(ipc)[:120] + ' -> [F]'],
+                          'rq': [{'t': 'require expr rewritecond', 'cond': False, 'all': False, 'none': False, 'src': f, 'line': n}],
                           'file': f, 'line': n}
                     cur['locs'].append(lo)
                 st['conds'] = []
@@ -2444,7 +2475,8 @@ def parse_nginx(iname, d):
                         rx = bool(a) and a[0] in ('~', '~*')
                         mod = a[0] if a and a[0] in ('=', '^~', '~', '~*') else ''
                         path = a[-1] if a else '/'
-                        loc = {'path': path, 'rx': rx, 'exact': mod == '=', 'reqs': [], 'file': f, 'line': n}
+                        loc = {'path': path, 'rx': rx, 'exact': mod == '=', 'stop': mod == '^~', 'ci': mod == '~*',
+                               'reqs': [], 'file': f, 'line': n}
                         cur['locs'].append(loc)
                         stack.append(('location', loc))
                     else:
@@ -2462,6 +2494,11 @@ def parse_nginx(iname, d):
                 elif dn in ('allow', 'deny', 'auth_basic', 'auth_request', 'satisfy') and loc is not None:
                     if not (dn == 'auth_basic' and len(tk) > 1 and tk[1] == 'off'):
                         loc['reqs'].append(' '.join(tk))
+                        arg = tk[1].rstrip(';') if len(tk) > 1 else ''
+                        t2 = ('%s from %s' % (dn, arg)) if dn in ('allow', 'deny') else \
+                            ('require valid-user' if dn in ('auth_basic', 'auth_request') else dn)
+                        loc.setdefault('rq', []).append({'t': t2.lower(), 'cond': False, 'all': False, 'none': False,
+                                                         'src': f, 'line': n})
                     if dn == 'allow' and pend_comment:
                         COMM.append((pend_comment[0], pend_comment[1], pend_comment[2], n, ' '.join(tk[1:])))
                 elif dn == 'proxy_pass' and len(tk) > 1 and loc is not None:
@@ -2516,28 +2553,154 @@ def bkey(up):
 
 
 # ------------------------------------------------------- pemetaan proxy & akses
-def loc_restricted_for(v, path):
-    """<Location>/<LocationMatch>/RewriteRule [F] (vhost ini + server config) yang membatasi path."""
-    locs = list(v['locs'])
-    g = GL.get(v['inst'])
-    if g is not None and g is not v:
-        locs += g['locs']
-    for lo in locs:
-        r, hard = restricted_reqs(lo['reqs'])
-        if not r:
+def close_paren(s, i):
+    dep, k = 0, i
+    while k < len(s):
+        c = s[k]
+        if c == '\\':
+            k += 2
             continue
+        if c == '(':
+            dep += 1
+        elif c == ')':
+            dep -= 1
+            if dep == 0:
+                return k
+        k += 1
+    return -1
+
+
+def regex_front(pat, cap):
+    """Bangun path depan yang cocok dengan regex publik dan menghasilkan capture pertama = cap."""
+    m = re.search(r'(?<!\\)\((?!\?)', pat)
+    if not m:
+        lit = pat
+        cap = ''
+    else:
+        e = close_paren(pat, m.start())
+        if e < 0:
+            return None
+        lit = pat[:m.start()] + '\x00' + pat[e + 1:]
+    lit = re.sub(r'^\^', '', lit)
+    lit = re.sub(r'\$$', '', lit)
+    lit = re.sub(r'\(\?:?[^)]*\)\??', '', lit)       # grup non-capture/opsional dibuang
+    lit = re.sub(r'(?<!\\)[?*+]|\{\d+(,\d*)?\}', '', lit)
+    lit = re.sub(r'\\(.)', r'\1', lit)
+    if re.search(r'[\[\]|]', lit):
+        return None
+    return lit.replace('\x00', cap)
+
+
+def auth_of(blk):
+    """Status otorisasi satu blok <Location>/<Proxy>/location nginx:
+    None (tidak ada directive akses), 'public', 'restricted', 'denied', atau 'cond' (hanya Require bersyarat <If>)."""
+    rq = blk.get('rq') or []
+    if not rq:
+        return None, ''
+    nonc = [r for r in rq if not r['cond']]
+    shown = '; '.join(x for x in blk['reqs'] if not x.startswith('(bersyarat)'))
+    if not nonc:
+        return 'cond', '; '.join(blk['reqs'])[:160]
+    ts = [r['t'] for r in nonc]
+    if any(re.match(r'^require\s+all\s+granted', r['t']) and not r['all'] and not r['none'] for r in nonc) or \
+            any(re.match(r'^allow\s+from\s+all\b', t) for t in ts):
+        return 'public', 'Require all granted' if any('granted' in t for t in ts) else 'Allow from all'
+    if [r for r in nonc if not r['none'] and
+            re.match(r'^(require\s+(?!all\b|method\b|not\b)\S+|allow\s+from\s+\S+)', r['t'])]:
+        return 'restricted', shown[:160]
+    if any(re.match(r'^(require\s+all\s+denied|deny\s+from\s+all)', t) for t in ts):
+        return 'denied', 'Require all denied'
+    if any(re.match(r'^require\s+method', t) for t in ts):
+        return 'public', 'hanya pembatasan metode (%s)' % shown[:80]
+    return None, ''
+
+
+def loc_match(lo, path):
+    if lo['rx']:
+        try:
+            return re.search(lo['path'], path) is not None
+        except re.error:
+            return False
+    if lo.get('exact'):
+        return path == lo['path']
+    p = lo['path']
+    if '*' in p or '?' in p:
+        return fnmatch.fnmatch(path, p) or fnmatch.fnmatch(path, p.rstrip('/') + '/*')
+    return path.startswith(p)
+
+
+def pacl_match(pa, url):
+    pat = pa['pat']
+    try:
+        return bool(re.search(pat, url)) if pa['rx'] else (pat == '*' or fnmatch.fnmatch(url, pat) or url.startswith(pat.rstrip('*')))
+    except re.error:
+        return False
+
+
+def ngx_loc_for(v, path):
+    """Pemilihan location nginx: '=' persis, lalu prefix terpanjang (^~ berhenti), lalu regex berurutan."""
+    best = None
+    for lo in v['locs']:
+        if lo.get('exact'):
+            if path == lo['path']:
+                return lo
+            continue
+        if not lo['rx'] and path.startswith(lo['path']) and (best is None or len(lo['path']) > len(best['path'])):
+            best = lo
+    if best is not None and best.get('stop'):
+        return best
+    for lo in v['locs']:
         if lo['rx']:
             try:
-                if re.search(lo['path'], path):
-                    return lo, hard
+                if re.search(lo['path'], path, re.I if lo.get('ci') else 0):
+                    return lo
             except re.error:
                 pass
-        elif lo.get('exact'):
-            if path == lo['path']:
-                return lo, hard
-        elif path.startswith(lo['path']):
-            return lo, hard
-    return None, []
+    return best
+
+
+def access_for(v, path, back, ngx=False):
+    """Akses efektif untuk path di vhost v -> (status, rincian, blok).
+    Apache: <Proxy> lalu semua <Location>/<LocationMatch> yang cocok (server config dulu, lalu vhost),
+    sesuai urutan config; blok terakhir yang punya directive akses yang berlaku (AuthMerging Off).
+    Require di dalam <If> dianggap bersyarat (tidak dihitung membatasi)."""
+    if ngx:
+        lo = ngx_loc_for(v, path)
+        a, d = auth_of(lo) if lo is not None else (None, '')
+        if a in (None, 'cond'):
+            return 'public', d if a == 'cond' else '', lo
+        return a, d, lo
+    g = GL.get(v['inst'])
+    vs = [g, v] if (g is not None and g is not v) else [v]
+    seq = [pa for vv in vs for pa in vv['pacl'] if back and pacl_match(pa, back)]
+    seq += [lo for vv in vs for lo in vv['locs'] if loc_match(lo, path)]
+    st_, det, blk, cond = 'public', '', None, None
+    for b in seq:
+        a, d = auth_of(b)
+        if a is None:
+            continue
+        if a == 'cond':
+            cond = d
+            continue
+        st_, det, blk = a, d, b
+    if st_ == 'public' and cond:
+        det = 'bersyarat: ' + cond
+    return st_, det, blk
+
+
+def loc_restricted_for(v, path):
+    st_, det, blk = access_for(v, path, '')
+    return (blk, [det]) if st_ in ('restricted', 'denied') else (None, [])
+
+
+def map_path(mp, cap='x'):
+    """Path contoh yang ditangani mapping (untuk regex: dibangun dari pola)."""
+    if mp['kind'] in ('ppm', 'rw'):
+        c = regex_front(mp['front'], cap)
+        if not c:
+            c = re.split(r'[\[\](){}.*+?|\\$]', re.sub(r'^\^', '', mp['front']))[0] or '/'
+        return c if c.startswith('/') else '/' + c
+    return mp['front'] or '/'
 
 
 def proxy_restricted(v, url):
@@ -2585,27 +2748,21 @@ ROWS, PUB, RES = [], [], []
 for v in VH:
     vname = v['name'] or v.get('addr') or '(global)'
     for mp in v['maps']:
-        lo = mp['loc']
-        hard = []
-        if lo is not None:
-            r, hard = restricted_reqs(lo['reqs'])
-            rl = lo if r else None
-        else:
-            rl, hard = loc_restricted_for(v, mp['front']) if mp['kind'] in ('pp', 'exact') else (None, [])
-        if rl is None and mp.get('cond_ip'):
-            rl, hard = mp, ['RewriteCond ' + '; '.join(mp['cond_ip'])[:150]]
-        if rl is None:
-            pa, h2 = proxy_restricted(v, mp['back'])
-            if pa is not None:
-                rl, hard = pa, ['<Proxy %s> ' % pa['pat'] + '; '.join(h2)]
-        acc = ('DIBATASI: ' + '; '.join(hard)[:160]) if rl else 'PUBLIK'
+        st_, det, blk = access_for(v, map_path(mp), mp['back'], bool(mp.get('ngx')))
+        if st_ == 'public' and mp.get('cond_ip'):
+            st_, det = 'restricted', 'RewriteCond ' + '; '.join(mp['cond_ip'])[:150]
+        if blk is not None and 'pat' in blk and st_ != 'public':
+            det = '<Proxy %s> %s' % (blk['pat'], det)
+        acc = {'public': 'PUBLIK' + (' (%s)' % det if det else ''), 'restricted': 'DIBATASI: ' + det,
+               'denied': 'DITOLAK: ' + det}[st_]
+        mp['acc'], mp['accd'] = st_, det
         for b in backends(v, mp['back']):
-            ROWS.append((v['inst'], vname, mp['kind'] + (' nocanon' if mp.get('nocanon') else ''), mp['front'], b, acc,
+            ROWS.append((v['inst'], vname, mp['kind'] + (' nocanon' if mp.get('nocanon') else ''), mp['front'], b, acc[:200],
                          '%s:%d' % (mp['file'], mp['line'])))
             ent = dict(mp, vh=v, vname=vname, b=b, up=url_parts(b))
             if ent['up'] is None:
                 continue
-            (RES if rl else PUB).append(ent)
+            (PUB if st_ == 'public' else RES).append(ent)
 
 
 def effective(v, path):
@@ -2636,44 +2793,6 @@ def ngx_backend_path(mp, path):
     return up[3] + path[len(mp['front']):]
 
 
-def close_paren(s, i):
-    dep, k = 0, i
-    while k < len(s):
-        c = s[k]
-        if c == '\\':
-            k += 2
-            continue
-        if c == '(':
-            dep += 1
-        elif c == ')':
-            dep -= 1
-            if dep == 0:
-                return k
-        k += 1
-    return -1
-
-
-def regex_front(pat, cap):
-    """Bangun path depan yang cocok dengan regex publik dan menghasilkan capture pertama = cap."""
-    m = re.search(r'(?<!\\)\((?!\?)', pat)
-    if not m:
-        lit = pat
-        cap = ''
-    else:
-        e = close_paren(pat, m.start())
-        if e < 0:
-            return None
-        lit = pat[:m.start()] + '\x00' + pat[e + 1:]
-    lit = re.sub(r'^\^', '', lit)
-    lit = re.sub(r'\$$', '', lit)
-    lit = re.sub(r'\(\?:?[^)]*\)\??', '', lit)       # grup non-capture/opsional dibuang
-    lit = re.sub(r'(?<!\\)[?*+]|\{\d+(,\d*)?\}', '', lit)
-    lit = re.sub(r'\\(.)', r'\1', lit)
-    if re.search(r'[\[\]|]', lit):
-        return None
-    return lit.replace('\x00', cap)
-
-
 def expand_back(mp, mm):
     tpl = re.sub(r'\$(\d)', r'\\\1', mp['b'])
     try:
@@ -2683,8 +2802,7 @@ def expand_back(mp, mm):
 
 
 def blocked_on(v, path, p):
-    lo, _ = loc_restricted_for(v, path)
-    if lo is not None or excluded(v, path):
+    if access_for(v, path, p['b'], bool(p.get('ngx')))[0] in ('restricted', 'denied') or excluded(v, path):
         return True
     eff = effective(v, path)
     return eff is not None and eff is not p and eff.get('front') != p['front']
@@ -2794,7 +2912,7 @@ carve = []
 for v in VH:
     pubs = [p for p in PUB if p['vh'] is v and p['kind'] == 'pp' and p['loc'] is None]
     for lo in v['locs']:
-        r_, hard = restricted_reqs(lo['reqs'])
+        r_ = auth_of(lo)[0] in ('restricted', 'denied')
         if not r_ or lo['rx'] or lo.get('exact') or any(mp['loc'] is lo for mp in v['maps']):
             continue
         for p in pubs:
@@ -2906,11 +3024,172 @@ with io.open(os.path.join(outd, 'web_bypass_tests.txt'), 'w', encoding='utf-8') 
         fo.write("curl -sk --path-as-is -o /dev/null -w '%%{http_code}  %%{url_effective}\\n' '%s'\n\n" % test_url(v, path))
 
 
-pub_root = [p for p in PUB if p['kind'] == 'pp' and p['up'][3] in ('', '/') and p['front'] not in ('/',)]
-for p in pub_root[:10]:
-    fnd('INFO', 'WEB-PROXY-02', 'Web', 'Path publik meneruskan seluruh aplikasi backend',
-        '%s%s -> %s (%s:%d)' % (p['vname'], p['front'], p['b'], p['file'], p['line']),
-        'Pastikan semua endpoint di backend memang boleh publik (UI admin, actuator, callback). Batasi path sensitif dengan <Location>/location.')
+# ------------------------------------------- paparan publik ke backend (vektor actuator/heapdump/konsol)
+MGMT_PROBE = sys.argv[9] if len(sys.argv) > 9 else ''
+
+
+def map_class(p):
+    """root  = seluruh akar backend; ctx = seluruh satu context/folder; prefix = sub-path; exact/regex = endpoint terbatas."""
+    up = p['up']
+    bpath = up[3].split('?')[0].split('$')[0]
+    f = p['front']
+    if p['kind'] in ('ppm', 'rw'):
+        if re.match(r'^\^?/?\(\.[*+]\)\$?$', f) or re.match(r'^\^?/\(\.[*+]\)', f):
+            return 'root'
+        return 'regex'
+    if p['kind'] == 'exact':
+        return 'exact'
+    if p.get('ngx') and up[3] == '':
+        bpath = f                            # nginx tanpa URI meneruskan path asli
+    if f in ('', '/') or bpath in ('', '/'):
+        return 'root'
+    segs = [s for s in bpath.split('/') if s]
+    if len(segs) == 1 and (bpath.endswith('/') or f.endswith('/') or re.match(r'^[a-z0-9._-]+$', segs[0])):
+        return 'ctx'
+    return 'prefix'
+
+
+def map_access(p, path):
+    return access_for(p['vh'], path, p['b'], bool(p.get('ngx')))[0]
+
+
+MG_SAMPLES = ('actuator/heapdump', 'manager/html')
+for p in PUB + RES:
+    p['cls'] = map_class(p)
+    base = p['front'].rstrip('/') + '/' if p['cls'] in ('root', 'ctx', 'prefix') else ''
+    if base and p['acc'] == 'public':
+        p['mgblk'] = 'ya' if all(map_access(p, base + s) in ('restricted', 'denied') for s in MG_SAMPLES) else 'tidak'
+        p['ppblk'] = 'ya' if map_access(p, base + 'x/..;/zz-uji') in ('restricted', 'denied') and \
+            map_access(p, base + 'zz-uji;x/a') in ('restricted', 'denied') else 'tidak'
+    else:
+        p['mgblk'] = p['ppblk'] = '-'
+
+roots = [p for p in PUB if p['cls'] == 'root']
+ctxs = [p for p in PUB if p['cls'] == 'ctx']
+if roots:
+    fnd('HIGH', 'WEB-EXPOSE-ROOT-01', 'Web',
+        'Seluruh akar aplikasi backend dipublikasikan lewat reverse proxy (konsol/actuator/webapp lain ikut terbuka)',
+        '; '.join('%s%s -> %s (%s:%d)' % (p['vname'], p['front'], p['b'], p['file'], p['line']) for p in roots[:10]),
+        'Di vhost: ganti ProxyPass / dengan allowlist endpoint yang dipakai partner (ProxyPassMatch "^/(path1|path2)$" url/$1) '
+        'dan <Location "/"> Require all denied untuk sisanya; batasi Require ip bila partner punya IP tetap. '
+        'Di backend: hapus webapp manager/host-manager/examples/ROOT bawaan, jmx-console/web-console/invoker, dan matikan actuator selain health.')
+if ctxs:
+    fnd('MEDIUM', 'WEB-EXPOSE-CTX-01', 'Web', 'Seluruh context aplikasi backend dipublikasikan lewat reverse proxy',
+        '; '.join('%s%s -> %s' % (p['vname'], p['front'], p['b']) for p in ctxs[:12]) + ('; ... (+%d)' % (len(ctxs) - 12) if len(ctxs) > 12 else ''),
+        'Semua endpoint di context itu (termasuk /<context>/actuator bila ada) bisa dijangkau dari luar. Persempit ke endpoint yang '
+        'dipakai (ProxyPassMatch "^/ctx/(a|b)$"), dan di aplikasi set management.endpoints.web.exposure.include=health.')
+nomg = collections.OrderedDict()
+for p in PUB:
+    if p['mgblk'] == 'tidak':
+        nomg.setdefault(p['vname'], []).append(p['front'])
+if nomg:
+    fnd('MEDIUM', 'WEB-NO-MGMT-BLOCK-01', 'Web',
+        'Vhost publik tidak memblok path management/konsol backend (actuator, manager, jmx-console)',
+        '; '.join('%s [%s]' % (k, ', '.join(sorted(set(x))[:5])) for k, x in list(nomg.items())[:12]),
+        'Tambahkan sebagai section TERAKHIR di dalam setiap <VirtualHost>: <LocationMatch "(?i)/(actuator|heapdump|threaddump|jolokia|'
+        'h2-console|swagger-ui|swagger-resources|v[23]/api-docs|manager|host-manager|jmx-console|web-console|invoker|web-inf|meta-inf)'
+        '(/|;|\\.|$)"> Require all denied </LocationMatch>. Blok global saja bisa kalah oleh <Location> di vhost.')
+nopp = collections.OrderedDict()
+for p in PUB:
+    if p['ppblk'] == 'tidak':
+        nopp.setdefault(p['vname'], []).append('%s->%s' % (p['front'], p['up'][0]))
+if nopp:
+    ajp = any(p['up'][0] == 'ajp' for p in PUB if p['ppblk'] == 'tidak')
+    fnd('MEDIUM' if ajp else 'LOW', 'WEB-NO-PATHPARAM-BLOCK-01', 'Web',
+        'Vhost publik tidak menolak trik path-parameter (..;/ dan ;x) ke backend Java',
+        '; '.join('%s [%s]' % (k, ', '.join(sorted(set(x))[:4])) for k, x in list(nopp.items())[:12]),
+        'Tomcat/Undertow/Spring menormalisasi /prefix/..;/lain menjadi /lain sehingga keluar dari prefix yang dipublikasikan. '
+        'Tambahkan di setiap <VirtualHost> (section terakhir): <LocationMatch "(;[^/]*/|\\.\\.;)"> Require all denied </LocationMatch>.')
+
+# Jangkauan backend (config basi / port mati)
+REACH = {}
+if not NO_NET:
+    import socket
+    for p in PUB + RES:
+        up = p['up']
+        if up[0] not in ('http', 'https', 'ajp', 'ws', 'wss', 'h2', 'h2c'):
+            continue
+        ip = resolve(up[1])
+        try:
+            port = int(up[2])
+        except ValueError:
+            continue
+        k = (ip, port)
+        if k in REACH or len(REACH) >= 80:
+            continue
+        try:
+            s = socket.socket(socket.AF_INET6 if ':' in ip else socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(2)
+            s.connect((ip, port))
+            REACH[k] = 'ok'
+        except socket.timeout:
+            REACH[k] = 'timeout'
+        except Exception as e:
+            REACH[k] = 'ditolak' if 'refused' in str(e).lower() else 'gagal:%s' % (str(e)[:40])
+        finally:
+            try:
+                s.close()
+            except Exception:
+                pass
+    with io.open(os.path.join(outd, 'web_backend_reach.txt'), 'w', encoding='utf-8') as fo:
+        fo.write('Uji TCP connect dari server ini ke setiap backend proxy (timeout 2 detik, tanpa kirim HTTP)\n\n')
+        for (ip, port), r in sorted(REACH.items()):
+            fo.write('%-40s %s\n' % ('%s:%d' % (ip, port), r))
+for p in PUB + RES:
+    try:
+        p['reach'] = REACH.get((resolve(p['up'][1]), int(p['up'][2])), '-')
+    except ValueError:
+        p['reach'] = '-'
+dead = [p for p in PUB + RES if p['reach'] not in ('ok', '-')]
+if dead:
+    fnd('MEDIUM' if any(p['acc'] == 'public' for p in dead) else 'LOW', 'WEB-BACKEND-DEAD-01', 'Web',
+        'Mapping proxy ke backend yang tidak merespons (config basi / service pindah)',
+        '; '.join(sorted(set('%s%s -> %s [%s]' % (p['vname'], p['front'], p['b'], p['reach']) for p in dead))[:12]),
+        'Hapus mapping yang backend-nya sudah tidak ada atau arahkan ke backend yang benar. Mapping publik yang menunjuk port mati '
+        'otomatis terbuka ke internet begitu port itu dipakai proses lain. "timeout" bisa juga berarti diblok firewall: konfirmasi.')
+
+# Peta mesin (dipakai alat korelasi lintas server)
+with io.open(os.path.join(outd, 'web_proxy_map.tsv'), 'w', encoding='utf-8') as fo:
+    fo.write('\t'.join(['instance', 'vhost', 'alias', 'listen', 'ssl', 'kind', 'front', 'backend', 'backend_host', 'backend_ip',
+                        'backend_port', 'backend_path', 'access', 'access_detail', 'class', 'mgmt_block', 'pathparam_block',
+                        'reach', 'config']) + '\n')
+    for p in PUB + RES:
+        v = p['vh']
+        up = p['up']
+        fo.write('\t'.join(x.replace('\t', ' ') for x in [
+            v['inst'], p['vname'], ' '.join(v['alias'][:6]), v.get('addr') or '-', 'ya' if v['ssl'] else '-', p['kind'],
+            p['front'], p['b'], up[1], resolve(up[1]), up[2], up[3], p['acc'], (p.get('accd') or '')[:150], p['cls'],
+            p['mgblk'], p['ppblk'], p['reach'], '%s:%d' % (p['file'], p['line'])]) + '\n')
+
+# Daftar uji live path management lewat vhost (dieksekusi bash: hanya kode status yang dicatat)
+if MGMT_PROBE:
+    with io.open(MGMT_PROBE, 'w', encoding='utf-8') as fo:
+        nprobe = 0
+        seen_p = set()
+        for p in PUB:
+            if p['cls'] not in ('root', 'ctx', 'prefix') or nprobe > 150:
+                continue
+            names, at = vh_target(p['vh'])
+            if not at:
+                continue
+            ip, port = at[0]
+            if ':' in ip:
+                continue
+            tip = '127.0.0.1' if ip in ('*', '_default_', '0.0.0.0', '') else ip
+            nm = names[0] if names else tip
+            ssl = 1 if (p['vh']['ssl'] or port == '443') else 0
+            base = p['front'].rstrip('/') + '/'
+            paths = ['zz-kontrol-tidak-ada-%d' % (len(seen_p) + 1), 'actuator', 'env', 'x/..;/actuator', 'x/..;/manager/html']
+            if p['cls'] == 'root':
+                paths += ['manager/html', 'host-manager/html', 'jmx-console/', 'web-console/', 'invoker/JMXInvokerServlet']
+            for pth in paths:
+                k = (nm, tip, port, base + pth)
+                if k in seen_p:
+                    continue
+                seen_p.add(k)
+                fo.write('%s\t%s\t%s\t%d\t%s\t%s\n' % (nm, tip, port, ssl, base + pth, p['front']))
+                nprobe += 1
+
 
 plain = sorted(set('%s -> %s' % (p['front'], p['b']) for p in PUB + RES if p['up'][0] in ('http', 'ajp', 'ws') and not is_loop(p['up'][1])))
 if plain:
@@ -2956,11 +3235,19 @@ if proto_bad:
 if idx:
     fnd('LOW', 'WEB-INDEX-01', 'Web', 'Directory listing aktif (Options Indexes / autoindex on)', '; '.join(idx[:10]),
         'Apache: Options -Indexes; Nginx: autoindex off;')
-tmp_acl = [c for c in COMM if re.search(r'pentest|pen-test|sementara|temporary|\btemp\b|\btest|uji|trial|vendor', c[2], re.I)]
+TMPRX = re.compile(r'pentest|pen-test|vapt|sementara|temporary|\btemp|\btest|uji|trial|vendor', re.I)
+tmp_acl = ['%s:%d %s -> %s' % (c[0], c[3], c[2][:50], c[4]) for c in COMM if TMPRX.search(c[2])]
+for v in VH:
+    for blk in v['locs'] + v['pacl']:
+        for r in blk.get('rq') or []:
+            if r['src'] and TMPRX.search(os.path.basename(r['src'])) and re.match(r'^(require\s+ip|allow\s+from)', r['t']):
+                tmp_acl.append('%s:%d (di-Include di %s %s) -> %s' % (r['src'], r['line'], v['name'] or '(global)',
+                                                                    blk.get('path') or blk.get('pat'), re.sub(r'^(require\s+ip|allow\s+from)\s+', '', r['t'])[:60]))
+tmp_acl = list(collections.OrderedDict.fromkeys(tmp_acl))
 if tmp_acl:
-    fnd('LOW', 'WEB-ACL-01', 'Web', 'IP sementara (pentest/uji/vendor) masih ada di whitelist',
-        '; '.join('%s:%d %s -> %s' % (c[0], c[3], c[2][:50], c[4]) for c in tmp_acl[:10]),
-        'Hapus IP sementara setelah kegiatan selesai; beri tanggal kedaluwarsa di komentar setiap entri whitelist.')
+    fnd('MEDIUM', 'WEB-ACL-01', 'Web', 'IP sementara (pentest/uji/vendor) masih ada di whitelist',
+        '; '.join(tmp_acl[:10]),
+        'Hapus baris Require ip / Include file ACL sementara setelah kegiatan selesai; beri tanggal kedaluwarsa di setiap entri whitelist.')
 
 # ------------------------------------------------------------------ lokasi log
 def strf_glob(p):
@@ -3138,7 +3425,28 @@ PAT = [
     ('scanner/tool', r'(sqlmap|nikto|nmap|masscan|zgrab|nuclei|acunetix|nessus|openvas|qualys|dirbuster|gobuster|ffuf|wpscan|feroxbuster|hydra|burp)', False),
 ]
 CP = [(n, re.compile(r, re.I), h) for n, r, h in PAT]
-LINE = re.compile(r'^(\S+) \S+ \S+ \[([^\]]+)\] "([^"]*)" (\d{3})')
+LINE = re.compile(r'^(\S+) \S+ \S+ \[([^\]]+)\] "([^"]*)" (\d{3})(?: (\d+|-))?')
+MGRX = re.compile(r'(?i)/(actuator(/|\b)|heapdump|threaddump|jolokia|manager/(html|text|status)|host-manager|jmx-console|web-console|'
+                  r'invoker/|[^ ]*\.hprof)|/(env|dump|trace|mappings|configprops)([?/ ]|$)')
+MGBIG = re.compile(r'(?i)heapdump|\.hprof|jolokia|threaddump|/dump([?/ ]|$)|/env([?/ ]|$)|actuator/env')
+MGKEYS = (b'actuator', b'heapdump', b'threaddump', b'jolokia', b'manager/', b'jmx-console', b'web-console', b'invoker',
+          b'/env', b'/dump', b'/trace', b'/mappings', b'/configprops', b'hprof')
+MGHITS = []                                    # (ip, ts, req, code, bytes, file)
+MGSEEN = set()
+
+
+def mg_hit(m, fname):
+    req = m.group(3)
+    parts = req.split(' ')
+    path = parts[1] if len(parts) > 1 else req
+    if not MGRX.search(path.split('?')[0] + ' '):
+        return
+    k = (m.group(1), m.group(2), req)
+    if k in MGSEEN:
+        return
+    MGSEEN.add(k)
+    b = m.group(5) or '-'
+    MGHITS.append((m.group(1), m.group(2), req, m.group(4), int(b) if b.isdigit() else 0, fname))
 stats = {n: {'n': 0, 'ok': 0, 'ip': collections.Counter(), 'okip': collections.Counter(), 'ex': []} for n, _, _ in CP}
 topip, tot, scanned, first, last = collections.Counter(), 0, [], None, None
 acc_files = sorted(set(acc_files), key=lambda x: -os.path.getmtime(x))[:16]
@@ -3180,6 +3488,7 @@ for p in acc_files:
             first = ts
         last = ts
         rest = l[m.end():]
+        mg_hit(m, p)
         for n, rx, hi in CP:
             if rx.search(req) or (n == 'scanner/tool' and rx.search(rest)):
                 s = stats[n]
@@ -3219,6 +3528,71 @@ att = [(n, stats[n]['n']) for n, _, _ in CP if stats[n]['n']]
 if att:
     fnd('INFO', 'IOC-WEB-02', 'IOC', 'Percobaan serangan/scan di access log', ', '.join('%s=%d' % x for x in att),
         'Rincian & IP sumber di raw/web_log_ioc.txt. Pertimbangkan WAF/rate-limit bila volume tinggi.')
+
+# ------------------------- perburuan akses ke endpoint management/heapdump di SEMUA access log (termasuk arsip .gz)
+HUNT_MAX = (200 if MAXB <= 5 * 1048576 else 2048) * 1048576
+HUNT_DAYS = 120
+hunt_done, hunt_bytes, hunt_files, t0 = set(acc_files), 0, 0, time.time()
+cands = set()
+for (kind, label, dirn), e in GRP.items():
+    if kind != 'access':
+        continue
+    for x in e['files']:
+        try:
+            if NOW - os.path.getmtime(x) < HUNT_DAYS * 86400:
+                cands.add(x)
+        except OSError:
+            pass
+for x in sorted(cands, key=lambda y: -os.path.getmtime(y)):
+    if x in hunt_done or hunt_bytes > HUNT_MAX or time.time() - t0 > 300:
+        continue
+    try:
+        fh = gzip.open(x, 'rb') if x.endswith('.gz') else io.open(x, 'rb')
+        for raw in fh:
+            hunt_bytes += len(raw)
+            if hunt_bytes > HUNT_MAX:
+                break
+            lo_ = raw.lower()
+            if not any(k in lo_ for k in MGKEYS):
+                continue
+            m = LINE.match(raw.decode('utf-8', 'replace'))
+            if m:
+                mg_hit(m, x)
+        fh.close()
+        hunt_files += 1
+    except Exception:
+        pass
+
+MGOK = [h for h in MGHITS if h[3].startswith('2')]
+MGBIGOK = [h for h in MGOK if MGBIG.search(h[2]) and (h[4] >= 1048576 or re.search(r'(?i)heapdump|\.hprof', h[2]))]
+MGAUTH = [h for h in MGHITS if h[3] in ('401', '407')]
+with io.open(os.path.join(outd, 'web_mgmt_hunt.txt'), 'w', encoding='utf-8') as fo:
+    fo.write('Perburuan request ke endpoint management/konsol/heapdump di access log\n')
+    fo.write('File 8 hari terakhir (lihat web_log_ioc.txt) + %d file lama/arsip s.d. %d hari, %.0f MB dibaca\n' % (
+        hunt_files, HUNT_DAYS, hunt_bytes / 1048576.0))
+    fo.write('Total request ke path management: %d  | dijawab 2xx: %d  | 2xx berukuran >= 1 MB / heapdump: %d  | 401: %d\n\n' % (
+        len(MGHITS), len(MGOK), len(MGBIGOK), len(MGAUTH)))
+    cnt = collections.Counter((h[3], re.sub(r'\?.*', '', h[2].split(' ')[1] if ' ' in h[2] else h[2])[:60]) for h in MGHITS)
+    fo.write('Ringkasan (kode, path):\n')
+    for (c, pth), n in cnt.most_common(40):
+        fo.write('  %s  %-60s %d\n' % (c, pth, n))
+    fo.write('\nRespons 2xx / 401 (maks 60, terbesar dulu):\n')
+    for h in sorted(MGOK + MGAUTH, key=lambda y: -y[4])[:60]:
+        fo.write('  %s [%s] "%s" %s %s  (%s)\n' % (h[0], h[1], red(h[2]), h[3], h[4], os.path.basename(h[5])))
+if MGBIGOK:
+    fnd('HIGH', 'IOC-MGMT-01', 'IOC', 'Heap dump / data memori kemungkinan pernah diunduh lewat web (respons 2xx berukuran besar)',
+        '; '.join('%s [%s] %s %s %d byte' % (h[0], h[1], red(h[2])[:80], h[3], h[4]) for h in MGBIGOK[:6]),
+        'Perlakukan sebagai insiden: identifikasi aplikasi backend path tersebut, anggap token sesi, password DB, API key dan private key '
+        'di memorinya bocor -> invalidasi sesi, rotasi signing key JWT & credential; blok path di proxy; telusuri aktivitas IP sumber.')
+elif MGOK:
+    fnd('MEDIUM', 'IOC-MGMT-02', 'IOC', 'Path management/konsol backend pernah dijawab 2xx lewat proxy',
+        '; '.join('%s [%s] %s %s' % (h[0], h[1], red(h[2])[:80], h[3]) for h in MGOK[:6]),
+        'Pastikan respons itu bukan halaman default/SPA. Bila endpoint actuator/konsol nyata, blok di proxy dan batasi di aplikasi. '
+        'Rincian di raw/web_mgmt_hunt.txt.')
+if MGAUTH:
+    fnd('LOW', 'IOC-MGMT-03', 'IOC', 'Konsol/endpoint management backend terdeteksi (dijawab 401 = ada, minta login)',
+        '; '.join(sorted(set(re.sub(r'\?.*', '', h[2])[:70] for h in MGAUTH))[:6]),
+        'Konsol yang ada di balik proxy publik tetap target brute force. Blok path tersebut di vhost.')
 
 # ------------------------------------------------------------------- output
 with io.open(os.path.join(outd, 'web_proxy_analysis.txt'), 'w', encoding='utf-8') as fo:
@@ -3442,6 +3816,39 @@ check_java_common() { # $1=pid $2=kategori $3=label
     "Aktifkan jmxremote.authenticate=true + SSL, atau bind JMX hanya ke localhost."
   echo "$cmd" | grep -qE 'jdwp|-Xdebug|-Xrunjdwp' && finding HIGH JAVA-DEBUG-01 "$cat" "Remote debug (JDWP) aktif di production (bisa RCE)" "$label (PID $pid)" \
     "Hapus opsi -agentlib:jdwp/-Xdebug dari startup production."
+  # Jalur membaca memori JVM tanpa HTTP: JMX remote, agen Jolokia, lokasi heap dump, akses jcmd lewat login
+  local jp ja jo hdp sh au ag
+  jp=$(echo "$cmd" | grep -oE 'com\.sun\.management\.jmxremote\.port=[0-9]+' | head -n1 | cut -d= -f2)
+  if [ -n "$jp" ] && ! echo "$cmd" | grep -q 'jmxremote.authenticate=false'; then
+    ja=$(listen_of_pid "$pid" | grep -E ":$jp\$" | head -n1)
+    if [ -z "$ja" ] || ! is_loopback "${ja%:*}"; then
+      finding MEDIUM JAVA-JMX-02 "$cat" "JMX remote listen di jaringan (heap dump & eksekusi MBean dari jarak jauh)" \
+        "$label (PID $pid) port $jp ${ja:+di $ja}$(echo "$cmd" | grep -q 'jmxremote.ssl=false' && echo ' ssl=false')" \
+        "Bind ke 127.0.0.1 (-Dcom.sun.management.jmxremote.host=127.0.0.1, Java 9+), wajib authenticate=true + ssl=true, dan batasi port dengan firewall hanya dari IP monitoring."
+    fi
+  fi
+  jo=$(echo "$cmd" | grep -oiE -- '-javaagent:[^ ]*jolokia[^ ]*' | head -n1)
+  if [ -n "$jo" ]; then
+    if echo "$jo" | grep -qE 'host=(0\.0\.0\.0|\*|[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)' && ! echo "$jo" | grep -qE 'host=127\.'; then
+      finding HIGH JAVA-JOLOKIA-01 "$cat" "Agen Jolokia (JMX lewat HTTP) aktif dan listen di jaringan" "$label (PID $pid): $jo" \
+        "Hapus -javaagent jolokia dari production, atau host=127.0.0.1 + user/password + policy read-only. Jolokia bisa memicu heap dump & mengubah MBean."
+    else
+      finding MEDIUM JAVA-JOLOKIA-02 "$cat" "Agen Jolokia (JMX lewat HTTP) aktif" "$label (PID $pid): $jo" \
+        "Pastikan hanya listen di 127.0.0.1 dengan autentikasi dan policy read-only, atau hapus dari production."
+    fi
+  fi
+  hdp=$(arg_val "$pid" "-XX:HeapDumpPath")
+  { [ -n "$hdp" ] && echo "$hdp"; pid_cwd "$pid"; } >> "$OUT/.hprof_dirs" 2>/dev/null
+  if [ "$user" != root ] && [ -s "$RAW/sshd_effective.txt" ]; then
+    au=$(awk 'tolower($1)=="allowusers"{for(i=2;i<=NF;i++)print $i}' "$RAW/sshd_effective.txt" | grep -vE '@' ; \
+         awk 'tolower($1)=="allowusers"{for(i=2;i<=NF;i++)print $i}' "$RAW/sshd_effective.txt" | grep -E '@\*$' | sed 's/@.*//')
+    ag=$(awk 'tolower($1)=="allowgroups"' "$RAW/sshd_effective.txt")
+    sh=$(getent passwd "$user" 2>/dev/null | cut -d: -f7)
+    case "$sh" in */nologin|*/false|"") ;; *)
+      if [ -n "$au" ]; then echo "$au" | grep -qx "$user" && JCMD_USERS="$JCMD_USERS $user($label)"
+      elif [ -z "$ag" ]; then JCMD_USERS="$JCMD_USERS $user($label)"; fi ;;
+    esac
+  fi
   local fwok="" st
   for addr in $(listen_of_pid "$pid"); do
     is_loopback "${addr%:*}" && continue
@@ -3460,10 +3867,6 @@ check_java_common() { # $1=pid $2=kategori $3=label
 analyze_spring_config() { # $1=file gabungan config, $2=label
   local f="$1" label="$2" keys
   [ -s "$f" ] || return
-  if grep -qiE 'management\.endpoints\.web\.exposure\.include\s*[=:]\s*["'\'']?\*' "$f" || grep -qiE '^\s*include\s*:\s*["'\'']?\*' "$f"; then
-    finding HIGH SB-ACT-01 SpringBoot "Semua endpoint Actuator di-expose (exposure.include=*)" "$label" \
-      "Set management.endpoints.web.exposure.include=health,info dan amankan dengan Spring Security."
-  fi
   grep -qiE 'management\.security\.enabled\s*[=:]\s*false|endpoints\.sensitive\s*[=:]\s*false' "$f" && \
     finding HIGH SB-ACT-02 SpringBoot "Keamanan Actuator dimatikan (Spring Boot 1.x)" "$label" "Hapus management.security.enabled=false / endpoints.sensitive=false."
   grep -qiE 'spring\.h2\.console\.enabled\s*[=:]\s*true' "$f" && \
@@ -3474,43 +3877,216 @@ analyze_spring_config() { # $1=file gabungan config, $2=label
     "Pindahkan secret ke environment variable / vault, atau enkripsi (Jasypt ENC()); permission file config 600 milik user aplikasi."
 }
 
-probe_actuator() { # $1=pid $2=label
+# Konfigurasi actuator/web EFEKTIF saat runtime: file di jar + file eksternal + profil aktif + env + -D + --arg.
+# spring_effective PID CFG SBVER ACT(ya|tidak|?) -> satu baris TSV:
+# ctx base mport maddr mctx expose sens heap profiles src_expose (dipisah \037)
+spring_effective() {
+  local pid="$1" cfg="$2" sbv="$3" envf="$OUT/.spenv.$$"
+  tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -iE '^(SERVER_|MANAGEMENT_|ENDPOINTS_|SPRING_PROFILES|SPRING_JMX)' > "$envf"
+  if [ -z "$PY" ]; then
+    local ctx base expose
+    ctx=$(grep -hE '^\s*server\.(servlet\.)?context-path\s*[=:]' "$cfg" 2>/dev/null | tail -n1 | sed -E 's/^[^=:]*[=:]\s*//')
+    base=$(grep -hE '^\s*management\.endpoints\.web\.base-path\s*[=:]' "$cfg" 2>/dev/null | tail -n1 | sed -E 's/^[^=:]*[=:]\s*//')
+    expose=$(grep -hE '^\s*management\.endpoints\.web\.exposure\.include\s*[=:]' "$cfg" 2>/dev/null | tail -n1 | sed -E 's/^[^=:]*[=:]\s*//')
+    printf '%s\037%s\037\037\037\037%s\037?\037?\037?\037file(tanpa python)\n' "$ctx" "${base:-/actuator}" "${expose:-health}"
+    rm -f "$envf"; return 0
+  fi
+  "$PY" - "$cfg" "$envf" "$(pid_cmd "$pid")" "$sbv" <<'PYEOF'
+from __future__ import print_function
+import sys, re, io
+cfgp, envp, cmd, sbv = sys.argv[1:5]
+major = int(re.match(r'(\d+)', sbv).group(1)) if re.match(r'\d+', sbv or '') else 0
+def sq(k): return re.sub(r'[._\-\[\]]', '', k.lower())
+def flat_yaml(txt):
+    docs, cur, stack = [], {}, []
+    for raw in txt.split('\n'):
+        if raw.strip() == '---':
+            docs.append(cur); cur, stack = {}, []; continue
+        if not raw.strip() or raw.lstrip().startswith('#') or raw.lstrip().startswith('- '):
+            continue
+        ind = len(raw) - len(raw.lstrip(' '))
+        m = re.match(r'^\s*([^:#]+?)\s*:\s*(.*)$', raw)
+        if not m: continue
+        while stack and stack[-1][0] >= ind: stack.pop()
+        key = '.'.join([s[1] for s in stack] + [m.group(1).strip().strip('"\'')])
+        val = re.sub(r'\s+#.*$', '', m.group(2)).strip()
+        if val == '' or val in ('|', '>'):
+            stack.append((ind, m.group(1).strip().strip('"\'')))
+        else:
+            cur[key] = val.strip('"\'')
+    docs.append(cur)
+    return docs
+def flat_props(txt):
+    d = {}
+    for l in txt.split('\n'):
+        l = l.strip()
+        if not l or l[0] in '#!': continue
+        m = re.match(r'^([^=:\s]+)\s*[=:]\s*(.*)$', l)
+        if m: d[m.group(1)] = m.group(2).strip()
+    return [d]
+secs, name, buf = [], None, []
+for l in io.open(cfgp, encoding='utf-8', errors='replace').read().split('\n'):
+    if l.startswith('##### '):
+        if name is not None: secs.append((name, '\n'.join(buf)))
+        name, buf = l[6:].strip(), []
+    else:
+        buf.append(l)
+if name is not None: secs.append((name, '\n'.join(buf)))
+env = {}
+for l in io.open(envp, encoding='utf-8', errors='replace').read().split('\n'):
+    if '=' in l:
+        k, v = l.split('=', 1); env[sq(k)] = (v, 'env ' + k)
+args = {}
+for m in re.finditer(r'(?:^|\s)(?:--|-D)([A-Za-z][\w.\-\[\]]*)=(\S*)', cmd):
+    args[sq(m.group(1))] = (m.group(2), ('arg --' if ('--' + m.group(1)) in cmd else 'arg -D') + m.group(1))
+# kumpulkan per lapisan: (eksternal?, profil, dict)
+layers = []
+for nm, txt in secs:
+    ext = '!/' not in nm
+    fn = nm.rsplit('/', 1)[-1]
+    pm = re.match(r'^(?:application|bootstrap)-([^.]+)\.', fn)
+    docs = flat_yaml(txt) if re.search(r'\.ya?ml$', fn) else flat_props(txt)
+    for d in docs:
+        prof = pm.group(1) if pm else (d.get('spring.config.activate.on-profile') or d.get('spring.profiles') or '')
+        layers.append((ext, prof, d, nm))
+def lookup_raw(key, profiles):
+    k = sq(key)
+    if k in args: return args[k]
+    if k in env: return env[k]
+    best = None
+    for ext in (False, True):
+        for prof_ok in (False, True):
+            for e, prof, d, nm in layers:
+                if e != ext: continue
+                if (prof != '') != prof_ok: continue
+                if prof and prof not in profiles: continue
+                for kk, vv in d.items():
+                    if sq(kk) == k: best = (vv, nm.rsplit('/', 1)[-1] + (' [ext]' if e else ''))
+    return best
+def resolve(v, profiles, depth=0):
+    if v is None or depth > 5: return v
+    def rep(m):
+        inner = m.group(1); dflt = None
+        if ':' in inner: inner, dflt = inner.split(':', 1)
+        r = lookup_raw(inner, profiles)
+        if r is None:
+            ev = env.get(sq(inner))
+            return ev[0] if ev else (dflt if dflt is not None else m.group(0))
+        return resolve(r[0], profiles, depth + 1)
+    return re.sub(r'\$\{([^}]+)\}', rep, v)
+pr = lookup_raw('spring.profiles.active', [])
+profiles = [x.strip() for x in (resolve(pr[0], []) if pr else '').split(',') if x.strip()]
+def get(key, dflt=''):
+    r = lookup_raw(key, profiles)
+    return (resolve(r[0], profiles), r[1]) if r else (dflt, '')
+if major == 1:
+    ctx = get('server.context-path')[0] or get('server.servlet.context-path')[0]
+    base = get('management.context-path')[0]
+    mport = get('management.port')[0]
+    maddr = get('management.address')[0]
+    mctx = ''
+    expose, src = '(1.x: semua endpoint; sensitif butuh login)', ''
+    if get('management.security.enabled')[0].lower() == 'false' or get('endpoints.sensitive')[0].lower() == 'false':
+        expose, src = '*', 'management.security.enabled=false'
+    heap = 'nonaktif' if get('endpoints.heapdump.enabled')[0].lower() == 'false' or get('endpoints.enabled')[0].lower() == 'false' else 'aktif'
+else:
+    ctx = get('server.servlet.context-path')[0] or get('server.context-path')[0]
+    base = get('management.endpoints.web.base-path', '/actuator')[0]
+    mport = get('management.server.port')[0]
+    maddr = get('management.server.address')[0]
+    mctx = get('management.server.base-path')[0] or get('management.server.servlet.context-path')[0]
+    ex = get('management.endpoints.web.exposure.include')
+    expose, src = (ex[0], ex[1]) if ex[0] else (('health' if major >= 3 or major == 0 else 'health,info'), 'default')
+    h1, h2 = get('management.endpoint.heapdump.access')[0].lower(), get('management.endpoint.heapdump.enabled')[0].lower()
+    dd = get('management.endpoints.access.default')[0].lower() or ('none' if get('management.endpoints.enabled-by-default')[0].lower() == 'false' else '')
+    heap = 'nonaktif' if (h1 == 'none' or h2 == 'false' or (dd == 'none' and not h1 and h2 != 'true')) else 'aktif'
+exc = [x.strip() for x in get('management.endpoints.web.exposure.exclude')[0].split(',') if x.strip()]
+SENS = ['heapdump', 'env', 'threaddump', 'jolokia', 'configprops', 'loggers', 'shutdown', 'logfile', 'mappings', 'beans',
+        'httpexchanges', 'httptrace', 'sessions', 'restart', 'refresh', 'gateway', 'trace', 'dump']
+inc = [x.strip() for x in expose.split(',') if x.strip()]
+sens = [s for s in SENS if (s in inc or '*' in inc) and s not in exc and not (s == 'heapdump' and heap == 'nonaktif')]
+def clean(x): return (x or '').replace('\t', ' ').strip().strip('"\'')
+print('\x1f'.join(clean(x) for x in [ctx.rstrip('/'), base.rstrip('/') if base != '/' else '', mport, maddr, mctx.rstrip('/'),
+                                   expose, ','.join(sens), heap, ','.join(profiles) or '-', src or '-']))
+PYEOF
+  rm -f "$envf"
+}
+
+# Baris peta aplikasi untuk korelasi lintas server (raw/app_contexts.tsv)
+app_ctx_row() { # kind label pid ctx actuator jolokia expose sens heap base mport maddr ver
+  [ -s "$RAW/app_contexts.tsv" ] || printf 'kind\tlabel\tpid\tuser\tlisten\tcontext\tactuator_lib\tjolokia_lib\texposure\tsensitive_exposed\theapdump\tbase_path\tmgmt_port\tmgmt_addr\tversion\n' > "$RAW/app_contexts.tsv"
+  local lst
+  lst=$(listen_of_pid "$3" 2>/dev/null | tr '\n' ' ')
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$(pid_user "$3" 2>/dev/null)" "${lst% }" \
+    "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" "${12}" "${13}" >> "$RAW/app_contexts.tsv"
+}
+
+lib_has() { # label pola -> ya|tidak|? (dari daftar library hasil scan arsip/folder lib)
+  local f found=0 any=0
+  for f in "$RAW"/app_"$(tagof "$1")"_*_libs.txt "$RAW"/libdir_"$(tagof "$1")"_*_libs.txt; do
+    [ -f "$f" ] || continue
+    any=1; grep -qiE "$2" "$f" && found=1
+  done
+  [ "$any" -eq 0 ] && { echo '?'; return; }
+  [ "$found" -eq 1 ] && echo ya || echo tidak
+}
+
+# probe_actuator PID LABEL CTX BASE MPORT MCTX SBMAJOR ACT
+# Menguji path actuator YANG BENAR (context-path + base-path, atau management port). Hanya halaman discovery,
+# /env & /mappings (Spring Boot 1.x) yang diminta; /heapdump TIDAK PERNAH diminta.
+probe_actuator() {
+  local pid="$1" label="$2" ctx="$3" base="$4" mport="$5" mctx="$6" maj="$7" act="$8"
   [ "$NO_NET" -eq 1 ] && return
   have curl || return
-  local pid="$1" label="$2" addr port tgt sch code tmp="$OUT/.act.$$" eps e sens crit
-  for addr in $(listen_of_pid "$pid"); do
+  if [ "$act" = tidak ]; then
+    echo "$label: library spring-boot-actuator TIDAK ada -> tidak ada endpoint actuator" >> "$RAW/sb_actuator.txt"; return
+  fi
+  local addrs addr port tgt sch code tmp="$OUT/.act.$$" eps e sens crit pfx paths pth
+  if [ -n "$mport" ] && [ "$mport" != "-1" ]; then
+    addrs=$(listen_of_pid "$pid" | grep -E ":$mport\$"); [ -z "$addrs" ] && addrs="127.0.0.1:$mport"
+    pfx="${mctx}${base}"
+  else
+    [ "$mport" = "-1" ] && { echo "$label: management.server.port=-1 (actuator HTTP dimatikan)" >> "$RAW/sb_actuator.txt"; return; }
+    addrs=$(listen_of_pid "$pid"); pfx="${ctx}${base}"
+  fi
+  pfx="/$(echo "$pfx" | sed 's#^/*##; s#//*#/#g')"
+  if [ "$maj" = 1 ]; then paths="${pfx%/}/env ${pfx%/}/mappings ${ctx}/actuator"; else paths="$pfx"; fi
+  for addr in $addrs; do
     port=${addr##*:}; tgt=$(target_of "$addr")
-    for sch in http https; do
-      code=$(curl -sk -m 6 -o "$tmp" -w '%{http_code}' "$sch://$tgt:$port/actuator" 2>/dev/null)
-      echo "$label $sch://$tgt:$port/actuator -> $code" >> "$RAW/sb_actuator.txt"
-      if [ "$code" = 200 ] && grep -q '_links' "$tmp" 2>/dev/null; then
-        eps=$(grep -oE '"[A-Za-z0-9-]+":\{"href"' "$tmp" | cut -d'"' -f2 | grep -v '^self$' | sort -u | tr '\n' ' ')
-        echo "  endpoint: $eps" >> "$RAW/sb_actuator.txt"
-        sens=""; crit=""
-        for e in $eps; do
-          case "$e" in env|heapdump|jolokia|shutdown|gateway|restart|refresh|logfile) crit="$crit $e"; sens="$sens $e" ;;
-                       threaddump|configprops|loggers|mappings|beans|httptrace|httpexchanges|auditevents|sessions|trace|dump) sens="$sens $e" ;; esac
-        done
-        if [ -n "$crit" ]; then
-          finding CRITICAL SB-ACT-03 SpringBoot "Endpoint Actuator berbahaya terbuka tanpa autentikasi" "$label $sch port $port:$crit (semua: $eps)" \
-            "Batasi exposure ke health,info; lindungi /actuator dengan Spring Security; pindahkan ke management.server.port yang hanya listen di 127.0.0.1; blok /actuator di reverse proxy. heapdump/env bisa membocorkan password."
-        elif [ -n "$sens" ]; then
-          finding HIGH SB-ACT-04 SpringBoot "Endpoint Actuator sensitif terbuka tanpa autentikasi" "$label $sch port $port:$sens" \
-            "Batasi exposure ke health,info dan lindungi dengan autentikasi."
-        else
-          finding LOW SB-ACT-05 SpringBoot "Actuator dapat diakses (hanya endpoint non-sensitif)" "$label $sch port $port: $eps" \
-            "Pastikan /actuator tidak bisa diakses dari internet lewat proxy."
+    for pth in $paths; do
+      pth="/$(echo "$pth" | sed 's#^/*##; s#//*#/#g')"
+      for sch in http https; do
+        code=$(curl --noproxy '*' -sk -m 6 -o "$tmp" -w '%{http_code}' "$sch://$tgt:$port$pth" 2>/dev/null)
+        echo "$label $sch://$tgt:$port$pth -> $code" >> "$RAW/sb_actuator.txt"
+        [ "$code" = 000 ] && continue
+        if [ "$code" = 200 ] && grep -q '_links' "$tmp" 2>/dev/null; then
+          eps=$(grep -oE '"[A-Za-z0-9-]+":\{"href"' "$tmp" | cut -d'"' -f2 | grep -v '^self$' | sort -u | tr '\n' ' ')
+          echo "  endpoint: $eps" >> "$RAW/sb_actuator.txt"
+          sens=""; crit=""
+          for e in $eps; do
+            case "$e" in env|heapdump|jolokia|shutdown|gateway|restart|refresh|logfile) crit="$crit $e"; sens="$sens $e" ;;
+                         threaddump|configprops|loggers|mappings|beans|httptrace|httpexchanges|auditevents|sessions|trace|dump) sens="$sens $e" ;; esac
+          done
+          if [ -n "$crit" ]; then
+            finding CRITICAL SB-ACT-03 SpringBoot "Endpoint Actuator berbahaya terbuka tanpa autentikasi" "$label $sch://$tgt:$port$pth:$crit (semua: $eps)" \
+              "Set management.endpoints.web.exposure.include=health, management.endpoint.heapdump.access=none (SB>=3.4) / .enabled=false; pindahkan ke management.server.port + management.server.address=127.0.0.1; blok path di reverse proxy. heapdump/env membocorkan token & password: rotasi bila pernah terekspos."
+          elif [ -n "$sens" ]; then
+            finding HIGH SB-ACT-04 SpringBoot "Endpoint Actuator sensitif terbuka tanpa autentikasi" "$label $sch://$tgt:$port$pth:$sens" \
+              "Batasi exposure ke health dan lindungi dengan autentikasi; blok path di reverse proxy."
+          else
+            finding LOW SB-ACT-05 SpringBoot "Actuator dapat diakses (hanya endpoint non-sensitif)" "$label $sch://$tgt:$port$pth: $eps" \
+              "Pastikan path ini tidak bisa dijangkau dari internet lewat proxy (blok di vhost)."
+          fi
+          break
+        elif [ "$code" = 200 ] && grep -qE '"(profiles|systemProperties|activeProfiles|propertySources)"' "$tmp" 2>/dev/null; then
+          finding CRITICAL SB-ACT-03 SpringBoot "Endpoint env Actuator terbuka tanpa autentikasi" "$label $sch://$tgt:$port$pth" \
+            "Amankan actuator (Spring Boot 1.x: management.security.enabled=true, endpoints.env.enabled=false, endpoints.heapdump.enabled=false) dan upgrade dari Spring Boot 1.x. Rotasi secret aplikasi ini."
+          break
+        elif [ "$code" = 401 ] || [ "$code" = 403 ]; then
+          echo "  (ada, dilindungi: $code)" >> "$RAW/sb_actuator.txt"; break
         fi
-        break
-      elif [ "$code" = 401 ] || [ "$code" = 403 ]; then
-        break
-      fi
+      done
     done
-    code=$(curl -sk -m 6 -o "$tmp" -w '%{http_code}' "http://$tgt:$port/env" 2>/dev/null)
-    if [ "$code" = 200 ] && grep -qE '"(profiles|systemProperties|activeProfiles)"' "$tmp" 2>/dev/null; then
-      finding CRITICAL SB-ACT-03 SpringBoot "Endpoint /env (Spring Boot 1.x) terbuka tanpa autentikasi" "$label port $port" \
-        "Amankan actuator (management.security.enabled=true) dan upgrade dari Spring Boot 1.x."
-    fi
   done
   rm -f "$tmp"
 }
@@ -3594,7 +4170,7 @@ finish_spring_config() { # $1=cfg $2=label
 }
 
 check_springboot() {
-  local pid="$1" jar base cfg d
+  local pid="$1" jar base cfg d sbv maj act jol eff ctx bpath mport maddr mctx expose sens heap prof src
   jar=$(arg_next "$pid" "-jar")
   [ -n "$jar" ] && [ "${jar#/}" = "$jar" ] && jar="$(pid_cwd "$pid")/$jar"
   base=$(basename "${jar:-springboot-$pid}" .jar)
@@ -3606,8 +4182,34 @@ check_springboot() {
   for d in $(classpath_dirs "$pid"); do run_path "$d"; scan_lib_dir "$d" "$base"; done
   spring_external_config "$pid" "$cfg"
   app_log_targets "$pid" "$base" "$cfg"
+  sbv=""
+  [ -f "$jar" ] && sbv=$(zip_cat "$jar" META-INF/MANIFEST.MF 2>/dev/null | tr -d '\r' | sed -n 's/^Spring-Boot-Version: *//p' | head -n1)
+  [ -z "$sbv" ] && sbv=$(cat "$RAW"/app_"$(tagof "$base")"_*_libs.txt "$RAW"/libdir_"$(tagof "$base")"_*_libs.txt 2>/dev/null | grep -oE '^spring-boot-[0-9][0-9.]*[0-9]' | head -n1 | sed 's/spring-boot-//')
+  maj=${sbv%%.*}
+  act=$(lib_has "$base" '^spring-boot-actuator-[0-9]'); jol=$(lib_has "$base" '^jolokia-')
+  eff=$(spring_effective "$pid" "$cfg" "$sbv")
+  IFS=$'\037' read -r ctx bpath mport maddr mctx expose sens heap prof src <<EOF
+$eff
+EOF
+  { echo "$base (PID $pid) Spring Boot ${sbv:-?} | actuator-lib=$act jolokia-lib=$jol | profil aktif=${prof:--}"
+    echo "  context-path='${ctx}' base-path='${bpath}' management.port='${mport}' management.address='${maddr}' management.base='${mctx}'"
+    echo "  exposure.include='${expose}' (sumber: ${src:--}) | sensitif ter-expose: ${sens:--} | heapdump: ${heap}"; echo; } >> "$RAW/sb_mgmt_effective.txt"
+  if [ "$act" != tidak ]; then
+    case ",$expose," in *,\*,*)
+      finding HIGH SB-ACT-01 SpringBoot "Semua endpoint Actuator di-expose (exposure.include=*)" "$base: sumber ${src:-?}; heapdump=${heap}" \
+        "Set management.endpoints.web.exposure.include=health (di file, env MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE, atau argumen start yang menimpanya), dan management.endpoint.heapdump.access=none (SB>=3.4) / management.endpoint.heapdump.enabled=false." ;;
+    *)
+      [ -n "$sens" ] && [ "$maj" != 1 ] && finding HIGH SB-ACT-06 SpringBoot "Endpoint Actuator sensitif di-expose lewat konfigurasi" "$base: $sens (exposure.include=$expose, sumber ${src:-?})" \
+        "Batasi management.endpoints.web.exposure.include=health; matikan heapdump/env/threaddump (management.endpoint.<id>.access=none atau .enabled=false)." ;;
+    esac
+    if [ -n "$mport" ] && [ "$mport" != "-1" ] && ! is_loopback "${maddr:-0.0.0.0}"; then
+      finding MEDIUM SB-ACT-07 SpringBoot "Port management Actuator terpisah dan listen di jaringan" "$base: management port $mport address=${maddr:-semua interface}" \
+        "Set management.server.address=127.0.0.1 (dan firewall port $mport). Port management tidak boleh lewat reverse proxy."
+    fi
+  fi
+  app_ctx_row springboot "$base" "$pid" "${ctx:-/}" "$act" "$jol" "$expose" "${sens:--}" "$heap" "$bpath" "${mport:--}" "${maddr:--}" "${sbv:-?}"
   finish_spring_config "$cfg" "$base"
-  probe_actuator "$pid" "$base"
+  probe_actuator "$pid" "$base" "$ctx" "$bpath" "$mport" "$mctx" "$maj" "$act"
 }
 
 # wildfly_ports_check CONFIG_XML LABEL [PID]
@@ -3856,6 +4458,27 @@ wildfly_static() {
         "Pastikan hanya aplikasi ini yang seharusnya ada di server ini."
     fi
   fi
+  # Konsol JBoss lama (jmx-console/web-console/invoker) = RCE/heap dump tanpa login di banyak versi
+  local legacy
+  legacy=$( { ls "$base/deployments" 2>/dev/null; awk '{print $3}' "$depmap" 2>/dev/null
+              find "$jh/server" -maxdepth 3 \( -iname 'jmx-console*' -o -iname 'web-console*' -o -iname '*invoker*' -o -iname 'admin-console*' \) 2>/dev/null; } \
+            | grep -iE '(^|/)(jmx-console|web-console|http-invoker|invoker|admin-console)' | sort -u | tr '\n' ' ')
+  [ -n "$legacy" ] && finding HIGH WF-LEGACY-01 WildFly "Konsol JBoss lama terpasang (jmx-console/web-console/invoker)" "$label: $legacy" \
+    "Undeploy/hapus konsol tersebut; aksesnya bisa deploy kode, membaca MBean dan memicu heap dump. Pastikan juga tidak dipetakan di reverse proxy."
+  # Peta aplikasi untuk korelasi lintas server
+  if [ -n "$wpid" ]; then
+    local wctx mg wact
+    wctx=$(grep -ohE "WFLYUT0021: Registered web context: '[^']*'" "$RAW/wildfly_${label}_deploy_status.txt" 2>/dev/null | sed "s/.*context: //; s/'//g" | sort -u | tr '\n' ',')
+    [ -z "$wctx" ] && wctx=$(echo "$ok $(awk '$2=="ya"{print $3}' "$depmap" 2>/dev/null)" | tr ' ' '\n' | grep -E '\.(war|ear)$' | sed -E 's/\.(war|ear)$//; s#^#/#' | sort -u | tr '\n' ',')
+    mg=$(sed -n 's/^interfaces : //p' "$RAW/wildfly_${label}_ports.txt" 2>/dev/null | tr ',' '\n' | sed -n 's/^ *management=//p' | head -n1)
+    wact=$(grep -qiE '!/(WEB-INF/lib/)?spring-boot-actuator-[0-9]' "$tmpl" 2>/dev/null && echo ya || echo tidak)
+    [ "$wact" = ya ] && finding INFO WF-SBACT-01 WildFly "Ada WAR berisi Spring Boot Actuator di WildFly" "$label: $(grep -oiE '^[^!]+!/(WEB-INF/lib/)?spring-boot-actuator-[0-9][^ ]*' "$tmpl" | cut -d'!' -f1 | sort -u | tr '\n' ' ')" \
+      "Pastikan exposure hanya health dan path /<context>/actuator diblok di reverse proxy."
+    app_ctx_row wildfly "$label" "$wpid" "${wctx%,}" "$wact" "$(grep -qi '!/.*jolokia' "$tmpl" && echo ya || echo tidak)" "-" "-" "-" "-" "-" "${mg:-?}" "${ver:-?}"
+    [ "$wact" = ya ] && [ "$NO_NET" -eq 0 ] && have curl && for d in $(echo "$wctx" | tr ',' ' '); do
+      probe_actuator "$wpid" "$label$d" "$d" "/actuator" "" "" 2 ya
+    done
+  fi
   find "$jh/modules" -name '*.jar' -printf 'modules!/%f\n' 2>/dev/null >> "$tmpl"
   [ "$SAFE" -eq 0 ] && while read -r f; do reg_archive "$label/modules" "$f"; done < <(find "$jh/modules" -name '*.jar' 2>/dev/null)
 }
@@ -3869,7 +4492,11 @@ check_wildfly() {
   log "Cek WildFly: $label (PID $pid)"
   check_java_common "$pid" WildFly "$label"
   [ -d "$jh" ] || return 0
-  cfgname=$(arg_next "$pid" "-c"); [ -z "$cfgname" ] && cfgname=$(arg_val "$pid" "--server-config")
+  cfgname=$(arg_next "$pid" "-c"); [ -z "$cfgname" ] && cfgname=$(arg_val "$pid" "-c")
+  [ -z "$cfgname" ] && cfgname=$(arg_val "$pid" "--server-config")
+  [ -z "$cfgname" ] && cfgname=$(arg_val "$pid" "--read-only-server-config")
+  [ -z "$cfgname" ] && cfgname=$(arg_next "$pid" "--read-only-server-config")
+  case "$cfgname" in -*) cfgname="" ;; esac
   echo "$cmd" | grep -q 'Host Controller\|Process Controller' && mode=domain
   run_path "$jh/modules"; run_path "$jh/bin"; run_path "$jh/jboss-modules.jar"
   wildfly_static "$jh" "$base" "$cfgname" "$mode" "$pid"
@@ -3887,6 +4514,8 @@ check_other_java() {
     [ -f "$jar" ] && { run_path "$jar"; scan_app_archive "$jar" "$base"; }
   fi
   for d in $(classpath_dirs "$pid"); do run_path "$d"; scan_lib_dir "$d" "$base"; done
+  app_ctx_row java "$base" "$pid" "-" "$(cat "$RAW"/app_"$(tagof "$base")"_*_libs.txt "$RAW"/libdir_"$(tagof "$base")"_*_libs.txt 2>/dev/null | grep -qiE '^spring-boot-actuator-[0-9]' && echo ya || echo tidak)" \
+    "-" "-" "-" "-" "-" "-" "-" "$(pid_cmd "$pid" | grep -oE '[a-z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+\.[A-Z][A-Za-z0-9_]*' | head -n1)"
 }
 
 #------------------------------------------------------------------------------
@@ -3976,6 +4605,70 @@ ask_paths() {
 #------------------------------------------------------------------------------
 # 11. TOMCAT (standalone)
 #------------------------------------------------------------------------------
+# Ringkasan akses jcmd: user yang menjalankan JVM bisa login SSH -> heap dump lokal tanpa jejak per orang
+java_access_summary() {
+  local u
+  u=$(echo "$JCMD_USERS" | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' ')
+  [ -n "$u" ] && finding LOW JAVA-HEAPACCESS-01 Java "User yang menjalankan JVM bisa login SSH langsung (jcmd GC.heap_dump tanpa jejak per orang)" "$u" \
+    "Hapus user aplikasi dari AllowUsers, login dengan akun personal lalu sudo -u terbatas (bukan ALL) dengan log_input/log_output; audit: -a always,exit -F arch=b64 -S execve -F exe=<JDK>/bin/jcmd -k heapdump."
+  return 0
+}
+
+# File heap dump / core dump di disk: berisi token sesi, password DB, private key yang sedang dimuat aplikasi
+check_heapdumps() {
+  [ "$SKIP_FS" -eq 1 ] && return 0
+  local d dirs out="$RAW/heapdump_files.txt" mode own size dt path ww="" ot="" n=0
+  dirs=$( { for d in /tmp /var/tmp /data /opt /srv /home /app /apps /u01 /usr/local /root /var/log /var/lib; do echo "$d"; done
+            [ -s "$OUT/.hprof_dirs" ] && cat "$OUT/.hprof_dirs"; } | while read -r d; do [ -d "$d" ] && rpath "$d"; done | sort -u)
+  [ -z "$dirs" ] && return 0
+  log "Cari file heap dump / core dump (maks 3 menit)"
+  # shellcheck disable=SC2086
+  timeout 180 find $dirs -xdev -maxdepth 7 -type f \( -iname '*.hprof' -o -iname '*.hprof.gz' -o -iname '*.hprof.zip' -o -iname 'java_pid*' \
+      -o -iname 'heapdump*' -o -iname '*.phd' -o -name 'core.[0-9]*' -o -iname 'javacore*.txt' \) -size +512k \
+      -printf '%m\t%u\t%s\t%TY-%Tm-%Td\t%p\n' 2>/dev/null | sort -u -t$'\t' -k5,5 > "$out"
+  [ -s "$out" ] || { rm -f "$out"; rm -f "$OUT/.hprof_dirs"; return 0; }
+  while IFS=$'\t' read -r mode own size dt path; do
+    n=$((n+1)); [ "$n" -gt 40 ] && break
+    if [ $(( 0$mode & 4 )) -ne 0 ]; then ww="$ww $path(${own},$((size/1048576))MB,$dt)"; else ot="$ot $path(${own},$((size/1048576))MB,$dt)"; fi
+  done < "$out"
+  [ -n "$ww" ] && finding HIGH JAVA-HPROF-01 Java "File heap dump/core dump bisa dibaca semua user (berisi token & secret di memori)" "$ww" \
+    "Pindahkan ke lokasi aman atau hapus setelah analisis; chmod 600. Anggap secret di dalamnya terekspos bila file pernah bisa dibaca user lain: rotasi."
+  [ -n "$ot" ] && finding MEDIUM JAVA-HPROF-02 Java "File heap dump/core dump tersimpan di server" "$ot" \
+    "Heap dump berisi token sesi, password DB dan private key. Hapus setelah dianalisis, set -XX:HeapDumpPath ke folder 700, jangan simpan di /tmp."
+  rm -f "$OUT/.hprof_dirs"
+  return 0
+}
+
+# Uji path management/konsol lewat setiap vhost publik (dari server ini, SNI/Host benar, --path-as-is).
+# Hanya kode status yang dicatat; body dibuang. Heapdump TIDAK pernah diminta (GET heapdump memicu dump memori).
+web_mgmt_probe() {
+  [ "$NO_NET" -eq 1 ] && { rm -f "$OUT/.mgmt_probe"; return 0; }
+  { [ -s "$OUT/.mgmt_probe" ] && have curl; } || { rm -f "$OUT/.mgmt_probe"; return 0; }
+  local name ip port ssl path front code sch n=0 hi="" med="" ctrl="" key lastkey=""
+  log "Uji path management lewat vhost publik: $(wc -l < "$OUT/.mgmt_probe") request (kode status saja)"
+  { echo "Uji path management/konsol lewat reverse proxy (dari server ini, SNI/Host vhost, --path-as-is). Body tidak disimpan."
+    echo "Aman: 403/404/400. 200 = TERBUKA. 401 = ada, minta login. Baris 'zz-kontrol' = path acak untuk mendeteksi backend"
+    echo "yang menjawab 200 untuk semua path (bila kontrol 200, hasil 200 lain di mapping itu belum tentu nyata)."; echo; } > "$RAW/web_mgmt_probe.txt"
+  while IFS=$'\t' read -r name ip port ssl path front; do
+    [ -z "$name" ] && continue
+    n=$((n+1)); [ "$n" -gt 160 ] && break
+    sch=http; [ "$ssl" = 1 ] && sch=https
+    code=$(curl --noproxy '*' -sk --path-as-is -m 6 -o /dev/null -w '%{http_code}' --resolve "$name:$port:$ip" "$sch://$name:$port$path" 2>/dev/null)
+    key="$name$front"
+    case "$path" in *zz-kontrol-tidak-ada-*) ctrl="$code"; lastkey="$key" ;; esac
+    echo "$code  $sch://$name:$port$path   (mapping $front)" >> "$RAW/web_mgmt_probe.txt"
+    case "$path" in *zz-kontrol-tidak-ada-*) continue ;; esac
+    [ "$key" = "$lastkey" ] && [ "$ctrl" = 200 ] && [ "$code" = 200 ] && continue
+    case "$code" in 200) hi="$hi $name$path" ;; 401) med="$med $name$path" ;; esac
+  done < "$OUT/.mgmt_probe"
+  rm -f "$OUT/.mgmt_probe"
+  [ -n "$hi" ] && finding HIGH WEB-MGMT-LIVE-01 Web "Path management/konsol backend TERBUKA lewat vhost publik (uji live 200)" "$hi" \
+    "Blok path di vhost (LocationMatch ... Require all denied, section terakhir di VirtualHost) dan matikan endpoint di aplikasi. Bila heapdump/env terbuka: perlakukan sebagai insiden, rotasi token/secret aplikasi itu. Rincian raw/web_mgmt_probe.txt."
+  [ -n "$med" ] && finding MEDIUM WEB-MGMT-LIVE-02 Web "Konsol/endpoint management backend ada di balik vhost publik (uji live 401)" "$med" \
+    "Endpoint ada dan hanya dilindungi login: target brute force dari internet. Blok path di vhost."
+  return 0
+}
+
 check_tomcat() {
   local pid="$1" cb ch label f n
   cb=$(arg_val "$pid" "-Dcatalina.base"); ch=$(arg_val "$pid" "-Dcatalina.home"); [ -z "$cb" ] && cb="$ch"
@@ -3996,6 +4689,21 @@ check_tomcat() {
         "Matikan connector AJP bila tidak dipakai; bila dipakai set address=127.0.0.1/IP proxy + secret, dan pastikan Tomcat >= 9.0.31/8.5.51/7.0.100."
     fi
   fi
+  if [ -f "$f" ] && grep -E '<Connector[^>]*protocol="AJP' "$f" | grep -vqE 'address="(127\.0\.0\.1|localhost|::1)"'; then
+    finding MEDIUM TC-AJP-02 Tomcat "Connector AJP listen di semua interface" "$label" \
+      "Set address=\"IP-internal\" pada Connector AJP dan batasi port dengan firewall hanya dari IP reverse proxy."
+  fi
+  local defapps="" d
+  for d in examples docs ROOT; do
+    [ -d "$cb/webapps/$d" ] || continue
+    [ "$d" = ROOT ] && ! ls "$cb/webapps/ROOT" 2>/dev/null | grep -qiE 'tomcat\.(png|svg|css)|RELEASE-NOTES' && continue
+    defapps="$defapps $d"
+  done
+  [ -n "$defapps" ] && finding LOW TC-DEF-01 Tomcat "Webapp bawaan Tomcat masih terpasang" "$label:$defapps" \
+    "Hapus webapps/examples, docs dan ROOT bawaan di production (mengungkap versi; examples punya riwayat celah)."
+  app_ctx_row tomcat "$label" "$pid" "$(ls "$cb/webapps" 2>/dev/null | sed -E 's/\.war$//' | sort -u | sed 's#^#/#; s#^/ROOT$#/#' | tr '\n' ',' | sed 's/,$//')" \
+    "$(find "$cb/webapps" -path '*WEB-INF/lib/spring-boot-actuator-*' 2>/dev/null | head -n1 | grep -q . && echo ya || echo tidak)" "-" "-" "-" "-" "-" "-" \
+    "$(grep -E '<Connector[^>]*protocol="AJP' "$f" 2>/dev/null | grep -oE 'address="[^"]*"' | head -n1)" "-"
   if [ -d "$cb/webapps/manager" ] || [ -d "$cb/webapps/host-manager" ]; then
     finding MEDIUM TC-MGR-01 Tomcat "Aplikasi Tomcat Manager/Host Manager terpasang" "$label" \
       "Hapus webapps/manager & host-manager di production, atau batasi RemoteAddrValve hanya dari IP admin."
@@ -4415,6 +5123,8 @@ detect_and_check_roles() {
   done
   analyze_web_and_logs
   web_live_vhosts
+  web_mgmt_probe
+  java_access_summary
 }
 
 write_summary() {
@@ -6085,6 +6795,7 @@ main() {
   check_docker_access
   detect_and_check_roles
   check_manual_paths
+  check_heapdumps
   check_extra
   collect_os_packages
   collect_container_configs
