@@ -188,9 +188,12 @@ def app_info(rep, pid, label):
         a['label'] = ra['label']
     c = rep['ctx'].get(pid)
     if c:
-        a.update({'kind': c.get('kind', a['kind']), 'label': c.get('label', a['label']), 'context': c.get('context', ''),
-                  'act': c.get('actuator_lib', '?'), 'expose': c.get('exposure', ''), 'sens': c.get('sensitive_exposed', ''),
-                  'mport': c.get('mgmt_port', ''), 'mgmt_addr': c.get('mgmt_addr', '')})
+        nv = lambda v: '' if v in (None, '-', '?') else v      # '-' = kosong di app_contexts.tsv
+        a.update({'kind': c.get('kind', a['kind']), 'label': c.get('label', a['label']), 'context': nv(c.get('context', '')),
+                  'act': c.get('actuator_lib', '?') or '?', 'expose': nv(c.get('exposure', '')), 'sens': nv(c.get('sensitive_exposed', '')),
+                  'mport': nv(c.get('mgmt_port', '')), 'mgmt_addr': nv(c.get('mgmt_addr', ''))})
+        if a['act'] == 'tidak':
+            a['sens'], a['expose'] = '', ''
         return a
     cmd = rep['procs'].get(pid, '')
     a['context'] = ctx_from_cmd(cmd)
@@ -347,7 +350,7 @@ def main():
             if be and st['listen'] == 'TIDAK':
                 sev = 'MEDIUM' if pub else 'LOW'
                 why.append('port backend %s tidak listen di %s (mapping basi / service pindah)' % (bport, bh))
-            elif pub and wide and app and (app['sens'] or ('*' in (app['expose'] or ''))):
+            elif pub and wide and app and app['act'] != 'tidak' and (app['sens'] or ('*' in (app['expose'] or ''))):
                 sev = 'CRITICAL'
                 why.append('%s publik dan backend punya actuator sensitif ter-expose (%s)' % (what, app['sens'] or app['expose']))
             elif pub and cls == 'root' and (not be or not app or app['kind'] in ('wildfly', 'tomcat', '?', 'java')):
